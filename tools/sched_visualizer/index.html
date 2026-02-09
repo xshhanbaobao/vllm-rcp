@@ -1,0 +1,1913 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>vLLM 调度可视化</title>
+<style>
+* { margin: 0; padding: 0; box-sizing: border-box; }
+body {
+    font-family: 'Segoe UI', system-ui, -apple-system, sans-serif;
+    background: #1a1a2e;
+    color: #e0e0e0;
+    overflow-x: hidden;
+}
+header {
+    background: linear-gradient(135deg, #16213e, #0f3460);
+    padding: 10px 24px;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    border-bottom: 2px solid #e94560;
+    position: sticky;
+    top: 0;
+    z-index: 100;
+}
+header h1 { font-size: 17px; color: #e94560; letter-spacing: 0.5px; }
+.header-right { display: flex; gap: 12px; align-items: center; flex-wrap: wrap; }
+.status {
+    font-size: 12px;
+    padding: 3px 10px;
+    border-radius: 10px;
+    background: #0f3460;
+}
+.status.connected { color: #4ecca3; border: 1px solid #4ecca3; }
+.status.disconnected { color: #e94560; border: 1px solid #e94560; }
+.stats-bar {
+    font-size: 12px;
+    color: #aaa;
+    display: flex;
+    gap: 10px;
+    flex-wrap: wrap;
+}
+.stats-bar .stat-item { white-space: nowrap; }
+.stats-bar span { color: #ccc; font-weight: 500; }
+.stats-bar .val-green { color: #4ecca3; }
+.stats-bar .val-yellow { color: #f9c74f; }
+.stats-bar .val-blue { color: #5e9cff; }
+.stats-bar .val-red { color: #e94560; }
+.controls {
+    background: #16213e;
+    padding: 7px 24px;
+    display: flex;
+    gap: 14px;
+    align-items: center;
+    font-size: 12px;
+    border-bottom: 1px solid #333;
+    flex-wrap: wrap;
+}
+.controls label { color: #aaa; display: flex; align-items: center; gap: 4px; }
+.controls input[type="number"] {
+    background: #0f3460;
+    border: 1px solid #444;
+    color: #e0e0e0;
+    padding: 2px 6px;
+    border-radius: 3px;
+    font-size: 11px;
+    width: 60px;
+}
+.controls input[type="checkbox"] { accent-color: #e94560; }
+.controls button {
+    background: #e94560;
+    color: white;
+    border: none;
+    padding: 3px 12px;
+    border-radius: 3px;
+    cursor: pointer;
+    font-size: 11px;
+    transition: background 0.2s;
+}
+.controls button:hover { background: #c73e54; }
+.controls button.secondary { background: #0f3460; border: 1px solid #444; }
+.controls button.secondary:hover { background: #1a3a6e; }
+.controls button.btn-blue { background: #3f7fbf; }
+.controls button.btn-blue:hover { background: #2d6aa0; }
+.controls button.btn-green { background: #2d8f6f; }
+.controls button.btn-green:hover { background: #237a5d; }
+.controls button.btn-orange { background: #c77b2f; }
+.controls button.btn-orange:hover { background: #a86622; }
+
+.config-bar {
+    font-size: 11px;
+    color: #888;
+    display: none;
+    gap: 10px;
+    flex-wrap: wrap;
+    padding: 4px 24px;
+    background: #12192e;
+    border-bottom: 1px solid #333;
+}
+.config-bar.visible { display: flex; }
+.config-bar .cfg-item { white-space: nowrap; }
+.config-bar .cfg-item span { color: #a29bfe; font-weight: 500; }
+
+.replay-bar {
+    display: none;
+    align-items: center;
+    gap: 10px;
+    padding: 6px 24px;
+    background: #16213e;
+    border-bottom: 1px solid #333;
+    font-size: 12px;
+}
+.replay-bar.visible { display: flex; }
+.replay-bar button {
+    background: #0f3460;
+    color: #e0e0e0;
+    border: 1px solid #444;
+    padding: 3px 10px;
+    border-radius: 3px;
+    cursor: pointer;
+    font-size: 11px;
+    transition: background 0.2s;
+}
+.replay-bar button:hover { background: #1a3a6e; }
+.replay-bar button.active { background: #e94560; border-color: #e94560; color: #fff; }
+.replay-bar .speed-btns { display: flex; gap: 3px; }
+.replay-bar .progress-container {
+    flex: 1;
+    display: flex;
+    align-items: center;
+    gap: 8px;
+}
+.replay-bar input[type="range"] {
+    flex: 1;
+    accent-color: #e94560;
+    height: 6px;
+}
+.replay-bar .progress-time {
+    color: #aaa; font-size: 11px; white-space: nowrap; min-width: 140px;
+}
+
+.legend {
+    display: flex;
+    gap: 14px;
+    padding: 5px 24px;
+    background: #16213e;
+    border-bottom: 1px solid #333;
+    font-size: 11px;
+    flex-wrap: wrap;
+}
+.legend-item { display: flex; align-items: center; gap: 4px; }
+.legend-color { width: 14px; height: 9px; border-radius: 2px; display: inline-block; }
+
+#chart-container { padding: 12px 24px; position: relative; }
+canvas {
+    display: block;
+    width: 100%;
+    background: #1a1a2e;
+    border: 1px solid #333;
+    border-radius: 3px;
+}
+#schedule-canvas { margin-bottom: 2px; }
+
+.tooltip {
+    display: none;
+    position: fixed;
+    background: rgba(15, 52, 96, 0.96);
+    color: #e0e0e0;
+    padding: 8px 12px;
+    border-radius: 5px;
+    font-size: 11px;
+    border: 1px solid #e94560;
+    pointer-events: none;
+    z-index: 200;
+    max-width: 400px;
+    line-height: 1.6;
+    box-shadow: 0 4px 16px rgba(0,0,0,0.4);
+}
+.modal-overlay {
+    display: none;
+    position: fixed;
+    top: 0; left: 0; right: 0; bottom: 0;
+    background: rgba(0,0,0,0.7);
+    z-index: 300;
+    justify-content: center;
+    align-items: center;
+}
+.modal-overlay.active { display: flex; }
+.modal-box {
+    background: #16213e;
+    border: 2px solid #e94560;
+    border-radius: 8px;
+    padding: 0;
+    width: 90vw;
+    max-width: 1200px;
+    max-height: 90vh;
+    overflow: auto;
+    box-shadow: 0 8px 40px rgba(0,0,0,0.6);
+}
+.modal-header {
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    padding: 10px 16px;
+    border-bottom: 1px solid #333;
+    background: #0f3460;
+    border-radius: 6px 6px 0 0;
+}
+.modal-header h2 { font-size: 14px; color: #e94560; margin: 0; }
+.modal-header-btns { display: flex; gap: 6px; align-items: center; }
+.modal-btn {
+    background: none; border: 1px solid #555; color: #aaa; font-size: 15px;
+    cursor: pointer; line-height: 1; border-radius: 4px; padding: 3px 7px;
+    transition: all .15s;
+}
+.modal-btn:hover { color: #e94560; border-color: #e94560; }
+.modal-close {
+    background: none; border: none; color: #aaa; font-size: 22px;
+    cursor: pointer; line-height: 1;
+}
+.modal-close:hover { color: #e94560; }
+.modal-box.fullscreen {
+    width: 100vw !important; max-width: 100vw !important;
+    height: 100vh !important; max-height: 100vh !important;
+    border-radius: 0; border: none;
+}
+.modal-box.fullscreen .modal-header { border-radius: 0; }
+.modal-box.fullscreen .modal-body canvas { height: calc(100vh - 220px); }
+.modal-body { padding: 12px 16px; }
+.modal-body canvas {
+    width: 100%;
+    background: #1a1a2e;
+    border: 1px solid #333;
+    border-radius: 3px;
+    margin-bottom: 10px;
+}
+.modal-info {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 16px;
+    font-size: 12px;
+    color: #ccc;
+    line-height: 1.8;
+}
+.modal-info .info-col { min-width: 220px; }
+</style>
+</head>
+<body>
+
+<header>
+    <h1>&#9889; 灵视-vLLM实时可视化引擎</h1>
+    <div class="header-right">
+        <div class="stats-bar">
+            <div class="stat-item">Total: <span id="totalReqs">0</span></div>
+            <div class="stat-item">Scheduled: <span id="scheduledReqs" class="val-green">0</span></div>
+            <div class="stat-item">Running: <span id="runningReqs" class="val-green">0</span></div>
+            <div class="stat-item">Waiting: <span id="waitingReqs" class="val-yellow">0</span></div>
+            <div class="stat-item">Done(Total): <span id="finishedReqs" class="val-blue">0</span></div>
+            <div class="stat-item">Done(EOS): <span id="doneEos" class="val-blue">0</span></div>
+            <div class="stat-item">Done(Max-Len): <span id="doneLen" class="val-yellow">0</span></div>
+            <div class="stat-item">Done(Abort): <span id="doneAbort" class="val-red">0</span></div>
+            <div class="stat-item">Peak Conc: <span id="peakConc" class="val-green">0</span></div>
+            <div class="stat-item">Steps: <span id="stepCount">0</span></div>
+            <div class="stat-item">Wave: <span id="waveCount" class="val-red">0</span></div>
+            <div class="stat-item">Preempted: <span id="preemptCount" class="val-red">0</span></div>
+            <div class="stat-item">Recompute: <span id="recomputeCount" class="val-red">0</span></div>
+            <div class="stat-item">TTFT: <span id="avgTTFT">-</span></div>
+            <div class="stat-item">TPOT: <span id="avgTPOT">-</span></div>
+            <div class="stat-item">Prompt Tput: <span id="promptTput">-</span></div>
+            <div class="stat-item">Gen Tput: <span id="genTput">-</span></div>
+            <div class="stat-item">KV Usage: <span id="kvUsage">-</span></div>
+            <div class="stat-item">Cache Hit: <span id="cacheHit">-</span></div>
+            <div class="stat-item">Uptime: <span id="uptime">-</span></div>
+        </div>
+        <span id="status" class="status disconnected">未连接</span>
+    </div>
+</header>
+
+<div id="configBar" class="config-bar">
+    <div class="cfg-item">🔧 引擎配置:</div>
+    <div class="cfg-item">DP: <span id="cfgDp">-</span></div>
+    <div class="cfg-item">TP: <span id="cfgTp">-</span></div>
+    <div class="cfg-item">PP: <span id="cfgPp">-</span></div>
+    <div class="cfg-item">Expert∥: <span id="cfgEP">-</span></div>
+    <div class="cfg-item">max-model-len: <span id="cfgMML">-</span></div>
+    <div class="cfg-item">max-batched-tokens: <span id="cfgMBT">-</span></div>
+    <div class="cfg-item">max-partial-prefills: <span id="cfgMPP">-</span></div>
+    <div class="cfg-item">max-num-seqs: <span id="cfgMNS">-</span></div>
+    <div class="cfg-item">chunked-prefill: <span id="cfgCP">-</span></div>
+    <div class="cfg-item">dtype: <span id="cfgDtype">-</span></div>
+    <div class="cfg-item">kv-dtype: <span id="cfgKVDtype">-</span></div>
+    <div class="cfg-item">gpu-mem-util: <span id="cfgGMU">-</span></div>
+</div>
+
+<div class="controls">
+    <label>时间窗口(秒):
+        <input type="number" id="timeWindow" value="30" min="5" max="600" step="5">
+    </label>
+    <label>DP 颜色数:
+        <input type="number" id="numColors" value="4" min="2" max="8">
+    </label>
+    <label>行高(0=自动):
+        <input type="number" id="rowHeight" value="0" min="0" max="30" step="1"
+               title="设为 0 则自动适应高度，大于 0 则手动指定像素行高">
+    </label>
+    <label>
+        <input type="checkbox" id="showWaves" checked>
+        显示 Wave
+    </label>
+    <button id="resetBtn" class="btn-blue">全局重置</button>
+    <button id="resetPauseBtn" class="btn-green">重置并暂停</button>
+    <button id="pauseBtn">暂停</button>
+    <button id="downloadLogBtn" class="btn-orange" title="下载当前日志文件">📥 下载日志</button>
+    <label class="file-label" style="cursor:pointer">
+        <button id="loadLogBtn" class="btn-orange" title="加载历史日志文件" onclick="document.getElementById('logFileInput').click()">📂 加载日志</button>
+    </label>
+    <input type="file" id="logFileInput" accept=".jsonl,.json,.txt" style="display:none">
+</div>
+
+<div id="replayBar" class="replay-bar">
+    <button id="replayPlayBtn" title="播放/暂停回放">▶ 播放</button>
+    <div class="speed-btns">
+        <button id="speed1x" class="active" data-speed="1">1x</button>
+        <button id="speed2x" data-speed="2">2x</button>
+        <button id="speed5x" data-speed="5">5x</button>
+        <button id="speed10x" data-speed="10">10x</button>
+        <button id="speed50x" data-speed="50">50x</button>
+        <button id="speed100x" data-speed="100">100x</button>
+    </div>
+    <div class="progress-container">
+        <input type="range" id="replayProgress" min="0" max="1000" value="1000" step="1">
+        <span id="replayTimeLabel" class="progress-time">--:--:-- / --:--:--</span>
+    </div>
+    <button id="replayExitBtn" title="退出回放模式">✕ 退出回放</button>
+</div>
+
+<div class="legend">
+    <div class="legend-item"><span class="legend-color" style="background:#4ecca3"></span> Prefill</div>
+    <div class="legend-item"><span class="legend-color" style="background:#f9c74f"></span> Decode</div>
+    <div class="legend-item"><span class="legend-color" style="background:#e94560"></span> Recompute</div>
+    <div class="legend-item"><span class="legend-color" style="background:#5e9cff"></span> 已完成</div>
+    <div class="legend-item"><span class="legend-color" style="background:#e94560; opacity:0.4"></span> Preempted</div>
+    <div class="legend-item"><span class="legend-color" style="background:transparent; border: 1px dashed rgba(233,69,96,0.6)"></span> Wave 边界</div>
+</div>
+
+<div id="chart-container">
+    <canvas id="schedule-canvas"></canvas>
+    <canvas id="kvcache-canvas"></canvas>
+    <div id="tooltip" class="tooltip"></div>
+</div>
+
+<div id="reqModal" class="modal-overlay">
+    <div class="modal-box">
+        <div class="modal-header">
+            <h2 id="modalTitle">请求详情</h2>
+            <div class="modal-header-btns">
+                <button class="modal-btn" id="modalFullscreen" title="全屏">&#x26F6;</button>
+                <button class="modal-btn" id="modalDownload" title="下载图片">&#x2B07;</button>
+                <button class="modal-close" id="modalClose">&times;</button>
+            </div>
+        </div>
+        <div class="modal-body">
+            <canvas id="modal-canvas"></canvas>
+            <div class="modal-info" id="modalInfo"></div>
+        </div>
+    </div>
+</div>
+
+<script>
+"use strict";
+
+// =====================================================================
+// State
+// =====================================================================
+const S = {
+    dpSize: 1,
+    requests: new Map(),
+    dpRequests: new Map(),
+    kvCache: [],
+    waves: [],
+    iterations: [],
+    currentWave: {},
+    engineConfig: null,  // runtime engine config
+
+    timeOrigin: null,
+    renderPaused: false,
+    ws: null,
+    eventCount: 0,
+
+    numWaiting: 0,
+    numRunning: 0,
+    numScheduled: 0,
+    // Throughput tracking (vLLM-compatible)
+    tputAccumPrompt: 0,
+    tputAccumGen: 0,
+    tputLastTime: null,
+    lastPromptTput: 0,
+    lastGenTput: 0,
+    lastPrefixCacheHitRate: -1,
+    stepCount: 0,
+    maxWave: 0,
+    peakConcurrent: 0,
+
+    autoScroll: true,
+    fixedTimeStart: null,
+    fixedTimeEnd: null,
+
+    hitRects: [],
+    crosshairX: null,   // mouse X in CSS pixels on chart-container
+
+    // Replay mode state
+    replayMode: false,
+    replayEvents: [],       // all events loaded from file
+    replayPlaying: false,
+    replaySpeed: 1,
+    replayIdx: 0,           // current event index in replay
+    replayTimerId: null,
+    replayTsMin: null,
+    replayTsMax: null,
+    replayCurrentTs: null,
+};
+
+const PHASE_COLORS = {
+    prefill:   '#4ecca3',
+    decode:    '#f9c74f',
+    recompute: '#e94560',
+    finished:  '#5e9cff',
+};
+
+const DP_PALETTES = [
+    'rgba(78, 204, 163, 0.07)',
+    'rgba(249, 199, 79, 0.07)',
+    'rgba(94, 156, 255, 0.07)',
+    'rgba(233, 69, 96, 0.07)',
+    'rgba(162, 155, 254, 0.07)',
+    'rgba(0, 206, 209, 0.07)',
+    'rgba(255, 165, 0, 0.07)',
+    'rgba(144, 238, 144, 0.07)',
+];
+
+const DP_LINE_COLORS = [
+    '#4ecca3', '#f9c74f', '#5e9cff', '#e94560',
+    '#a29bfe', '#00ced1', '#ffa500', '#90ee90',
+];
+
+// =====================================================================
+// WebSocket — events ALWAYS processed (pause only freezes rendering)
+// =====================================================================
+function connect() {
+    const proto = location.protocol === 'https:' ? 'wss' : 'ws';
+    const ws = new WebSocket(`${proto}://${location.host}/ws`);
+    S.ws = ws;
+    ws.onopen = () => {
+        document.getElementById('status').textContent = '已连接';
+        document.getElementById('status').className = 'status connected';
+    };
+    ws.onclose = () => {
+        document.getElementById('status').textContent = '未连接';
+        document.getElementById('status').className = 'status disconnected';
+        setTimeout(connect, 2000);
+    };
+    ws.onerror = () => {};
+    ws.onmessage = (msg) => {
+        try {
+            const ev = JSON.parse(msg.data);
+            processEventWithCapture(ev);
+        } catch(e) { console.error('Event processing error:', e, msg.data); }
+    };
+}
+
+function processEvent(ev) {
+    S.eventCount++;
+    if (S.timeOrigin === null && ev.ts) S.timeOrigin = ev.ts;
+
+    switch (ev.event) {
+    case 'vis_metadata':
+    case 'metadata':
+        if (ev.dp_size) S.dpSize = ev.dp_size;
+        break;
+
+    case 'engine_config':
+        if (ev.config) {
+            S.engineConfig = ev.config;
+            updateConfigBar();
+        }
+        break;
+
+    case 'vis_reset':
+        resetState();
+        break;
+
+    case 'vis_load_complete':
+        // After loading a file, enter replay mode showing all data
+        enterReplaySnapshot();
+        break;
+
+    case 'req_arrived': {
+        const r = {
+            dpRank: ev.dp_rank, arrivedTs: ev.ts, phases: [],
+            finishedTs: null, finishReason: null, preemptions: [],
+            lastPhaseStart: null, lastPhase: null,
+            numTokens: 0, numComputedTokens: 0,
+            prefillTokens: 0, decodeTokens: 0, recomputeTokens: 0,
+            firstDecodeTs: null,
+        };
+        S.requests.set(ev.req_id, r);
+        if (!S.dpRequests.has(ev.dp_rank)) S.dpRequests.set(ev.dp_rank, []);
+        S.dpRequests.get(ev.dp_rank).push(ev.req_id);
+        break;
+    }
+
+    case 'req_scheduled': {
+        let r = S.requests.get(ev.req_id);
+        if (!r) {
+            r = {
+                dpRank: ev.dp_rank, arrivedTs: ev.ts, phases: [],
+                finishedTs: null, finishReason: null, preemptions: [],
+                lastPhaseStart: null, lastPhase: null,
+                numTokens: 0, numComputedTokens: 0,
+                prefillTokens: 0, decodeTokens: 0, recomputeTokens: 0,
+                firstDecodeTs: null,
+            };
+            S.requests.set(ev.req_id, r);
+            if (!S.dpRequests.has(ev.dp_rank)) S.dpRequests.set(ev.dp_rank, []);
+            S.dpRequests.get(ev.dp_rank).push(ev.req_id);
+        }
+        r.numTokens = ev.num_tokens || 0;
+        r.numComputedTokens = ev.num_computed_tokens || 0;
+        // Accumulate per-phase token counts
+        const nt = ev.num_tokens || 0;
+        if (ev.phase === 'prefill') r.prefillTokens += nt;
+        else if (ev.phase === 'decode') {
+            r.decodeTokens += nt;
+            if (!r.firstDecodeTs) r.firstDecodeTs = ev.ts;
+        }
+        else if (ev.phase === 'recompute') r.recomputeTokens += nt;
+        if (r.lastPhase && r.lastPhase !== ev.phase && r.lastPhaseStart) {
+            r.phases.push({ start: r.lastPhaseStart, end: ev.ts, phase: r.lastPhase });
+        }
+        if (r.lastPhase !== ev.phase || !r.lastPhaseStart) {
+            r.lastPhaseStart = ev.ts;
+        }
+        r.lastPhase = ev.phase;
+        break;
+    }
+
+    case 'req_preempted': {
+        const r = S.requests.get(ev.req_id);
+        if (r) {
+            if (r.lastPhaseStart) {
+                r.phases.push({ start: r.lastPhaseStart, end: ev.ts, phase: r.lastPhase || 'decode' });
+            }
+            r.preemptions.push({ ts: ev.ts });
+            r.lastPhaseStart = null;
+            r.lastPhase = null;
+        }
+        break;
+    }
+
+    case 'req_finished': {
+        const r = S.requests.get(ev.req_id);
+        if (r) {
+            if (r.lastPhaseStart) {
+                r.phases.push({ start: r.lastPhaseStart, end: ev.ts, phase: r.lastPhase || 'decode' });
+            }
+            r.finishedTs = ev.ts;
+            r.finishReason = ev.finish_reason;
+            r.lastPhaseStart = null;
+            r.lastPhase = null;
+        }
+        break;
+    }
+
+    case 'iteration': {
+        S.iterations.push({
+            iter_start: ev.iter_start, iter_end: ev.iter_end,
+            dp_rank: ev.dp_rank, total_tokens: ev.total_tokens,
+        });
+        if (ev.num_waiting !== undefined) S.numWaiting = ev.num_waiting;
+        if (ev.num_running !== undefined) {
+            S.numRunning = ev.num_running;
+            if (ev.num_running > S.peakConcurrent) S.peakConcurrent = ev.num_running;
+        }
+        if (ev.num_scheduled !== undefined) S.numScheduled = ev.num_scheduled;
+        // Accumulate throughput tokens
+        if (ev.num_prompt_tokens !== undefined) S.tputAccumPrompt += ev.num_prompt_tokens;
+        if (ev.num_generation_tokens !== undefined) S.tputAccumGen += ev.num_generation_tokens;
+        if (ev.prefix_cache_hit_rate !== undefined && ev.prefix_cache_hit_rate >= 0) {
+            S.lastPrefixCacheHitRate = ev.prefix_cache_hit_rate;
+        }
+        if (ev.step !== undefined) S.stepCount = ev.step;
+        if (ev.scheduled_req_phases) {
+            for (const [reqId, phase] of Object.entries(ev.scheduled_req_phases)) {
+                const r = S.requests.get(reqId);
+                if (r && r.lastPhaseStart) {
+                    r.phases.push({ start: r.lastPhaseStart, end: ev.iter_end, phase });
+                    r.lastPhaseStart = ev.iter_end;
+                    r.lastPhase = phase;
+                }
+            }
+        }
+        break;
+    }
+
+    case 'kv_cache':
+        S.kvCache.push({
+            ts: ev.ts, dp_rank: ev.dp_rank, usage: ev.usage,
+            num_gpu_blocks: ev.num_gpu_blocks, num_used_blocks: ev.num_used_blocks,
+        });
+        if (S.kvCache.length > S.dpSize * 10000) {
+            S.kvCache = S.kvCache.slice(-S.dpSize * 5000);
+        }
+        break;
+
+    case 'wave_change':
+        S.waves.push({ wave_id: ev.wave_id, ts: ev.ts, state: ev.state, dp_rank: ev.dp_rank });
+        S.currentWave[ev.dp_rank] = ev.wave_id;
+        if (ev.wave_id > S.maxWave) S.maxWave = ev.wave_id;
+        break;
+    }
+}
+
+// =====================================================================
+// Helpers
+// =====================================================================
+const MARGIN_LEFT = 80, MARGIN_RIGHT = 20, MARGIN_TOP = 16, MARGIN_BOTTOM = 30;
+const KV_CHART_HEIGHT = 160;
+const MIN_ROW_HEIGHT = 2;
+
+function getTimeWindow() { return parseFloat(document.getElementById('timeWindow').value) || 30; }
+function getNumColors() { return parseInt(document.getElementById('numColors').value) || 4; }
+function getManualRowH() { const v = parseInt(document.getElementById('rowHeight').value); return isNaN(v) ? 0 : v; }
+function tNow() { return S.replayMode && S.replayCurrentTs ? S.replayCurrentTs : Date.now() / 1000; }
+
+function formatTime(ts) {
+    const d = new Date(ts * 1000);
+    const hh = String(d.getHours()).padStart(2, '0');
+    const mm = String(d.getMinutes()).padStart(2, '0');
+    const ss = String(d.getSeconds()).padStart(2, '0');
+    return `${hh}:${mm}:${ss}`;
+}
+
+function computeRowHeight(dpHeight, numReqs) {
+    const manual = getManualRowH();
+    if (manual > 0) return manual;
+    if (numReqs <= 0) return 14;
+    return Math.max(MIN_ROW_HEIGHT, Math.min(14, Math.floor((dpHeight - 4) / numReqs)));
+}
+
+function doReset() {
+    let tMin = Infinity, tMax = -Infinity;
+    for (const [, r] of S.requests) {
+        if (r.arrivedTs < tMin) tMin = r.arrivedTs;
+        const endTs = r.finishedTs || tNow();
+        if (endTs > tMax) tMax = endTs;
+    }
+    if (tMin === Infinity) return;
+    const span = Math.max(tMax - tMin + 2, 5);
+    document.getElementById('timeWindow').value = Math.ceil(span);
+    document.getElementById('rowHeight').value = '0';
+    // Resume auto-scroll so the chart keeps scrolling in real-time
+    S.autoScroll = true;
+    S.fixedTimeStart = null;
+    S.fixedTimeEnd = null;
+}
+
+function getTimeRange() {
+    const tw = getTimeWindow();
+    const tn = S.replayMode ? (S.replayCurrentTs || tNow()) : tNow();
+    if (!S.autoScroll && S.fixedTimeStart !== null) {
+        return { tStart: S.fixedTimeStart, tEnd: S.fixedTimeEnd };
+    }
+    return { tStart: tn - tw, tEnd: tn };
+}
+
+// =====================================================================
+// Canvas setup
+// =====================================================================
+const schedCanvas = document.getElementById('schedule-canvas');
+const kvCanvas = document.getElementById('kvcache-canvas');
+const schedCtx = schedCanvas.getContext('2d');
+const kvCtx = kvCanvas.getContext('2d');
+const tooltipEl = document.getElementById('tooltip');
+
+function resize() {
+    const container = document.getElementById('chart-container');
+    const w = container.clientWidth - 48;
+    const dpr = window.devicePixelRatio || 1;
+    const dpSize = Math.max(S.dpSize, 1);
+    let totalRows = 0;
+    for (let dp = 0; dp < dpSize; dp++) totalRows += (S.dpRequests.get(dp) || []).length;
+    const baseH = Math.max(300, Math.min(totalRows * 14 + MARGIN_TOP + MARGIN_BOTTOM + dpSize * 28, 900));
+
+    schedCanvas.width = w * dpr;
+    schedCanvas.height = baseH * dpr;
+    schedCanvas.style.width = w + 'px';
+    schedCanvas.style.height = baseH + 'px';
+    schedCtx.setTransform(dpr, 0, 0, dpr, 0, 0);
+
+    kvCanvas.width = w * dpr;
+    kvCanvas.height = KV_CHART_HEIGHT * dpr;
+    kvCanvas.style.width = w + 'px';
+    kvCanvas.style.height = KV_CHART_HEIGHT + 'px';
+    kvCtx.setTransform(dpr, 0, 0, dpr, 0, 0);
+}
+
+// =====================================================================
+// Schedule chart
+// =====================================================================
+function drawScheduleChart() {
+    const W = schedCanvas.width / (window.devicePixelRatio || 1);
+    const H = schedCanvas.height / (window.devicePixelRatio || 1);
+    const ctx = schedCtx;
+    ctx.clearRect(0, 0, W, H);
+    S.hitRects = [];
+
+    const { tStart, tEnd } = getTimeRange();
+    const timeWindow = tEnd - tStart;
+    const t_now = tNow();
+    const cL = MARGIN_LEFT, cR = W - MARGIN_RIGHT, cT = MARGIN_TOP, cB = H - MARGIN_BOTTOM;
+    const cW = cR - cL, cH = cB - cT;
+    const dpSize = Math.max(S.dpSize, 1);
+    const dpHeight = cH / dpSize;
+    const numColors = getNumColors();
+    const tToX = (t) => cL + ((t - tStart) / timeWindow) * cW;
+
+    // DP background
+    for (let dp = 0; dp < dpSize; dp++) {
+        const y0 = cT + dp * dpHeight;
+        ctx.fillStyle = DP_PALETTES[dp % numColors];
+        ctx.fillRect(cL, y0, cW, dpHeight);
+        ctx.fillStyle = '#777';
+        ctx.font = '11px monospace';
+        ctx.textAlign = 'right';
+        ctx.textBaseline = 'middle';
+        ctx.fillText(`DP ${dp}`, cL - 8, y0 + dpHeight / 2);
+        if (dp > 0) {
+            ctx.strokeStyle = 'rgba(100,100,100,0.5)';
+            ctx.lineWidth = 1;
+            ctx.setLineDash([4, 3]);
+            ctx.beginPath(); ctx.moveTo(cL, y0); ctx.lineTo(cR, y0); ctx.stroke();
+            ctx.setLineDash([]);
+        }
+    }
+
+    // Wave boundaries
+    if (document.getElementById('showWaves').checked) {
+        for (const wt of S.waves) {
+            if (wt.ts < tStart || wt.ts > tEnd) continue;
+            const x = tToX(wt.ts);
+            ctx.strokeStyle = 'rgba(233, 69, 96, 0.35)';
+            ctx.lineWidth = 1.5;
+            ctx.setLineDash([5, 3]);
+            ctx.beginPath(); ctx.moveTo(x, cT); ctx.lineTo(x, cB); ctx.stroke();
+            ctx.setLineDash([]);
+            ctx.fillStyle = 'rgba(233, 69, 96, 0.65)';
+            ctx.font = '9px monospace';
+            ctx.textAlign = 'center';
+            ctx.textBaseline = 'bottom';
+            ctx.fillText(`W${wt.wave_id}`, x, cT - 1);
+        }
+    }
+
+    // Request bars
+    for (let dp = 0; dp < dpSize; dp++) {
+        const reqIds = S.dpRequests.get(dp) || [];
+        if (!reqIds.length) continue;
+        const dpY0 = cT + dp * dpHeight;
+        const rowH = computeRowHeight(dpHeight, reqIds.length);
+
+        for (let ri = 0; ri < reqIds.length; ri++) {
+            const reqId = reqIds[ri];
+            const r = S.requests.get(reqId);
+            if (!r) continue;
+            const rowY = dpY0 + 2 + ri * rowH;
+            if (rowY + rowH < cT || rowY > cB) continue;
+
+            for (const ph of r.phases) {
+                if (ph.end < tStart || ph.start > tEnd) continue;
+                const x1 = Math.max(tToX(ph.start), cL);
+                const x2 = Math.min(tToX(ph.end), cR);
+                ctx.fillStyle = PHASE_COLORS[ph.phase] || '#888';
+                ctx.fillRect(x1, rowY, Math.max(x2 - x1, 1), rowH - 1);
+            }
+
+            if (r.lastPhaseStart && !r.finishedTs) {
+                const ps = Math.max(tToX(r.lastPhaseStart), cL);
+                const pe = Math.min(tToX(t_now), cR);
+                if (pe > ps) {
+                    ctx.fillStyle = PHASE_COLORS[r.lastPhase] || '#888';
+                    ctx.globalAlpha = 0.55;
+                    ctx.fillRect(ps, rowY, pe - ps, rowH - 1);
+                    ctx.globalAlpha = 1.0;
+                }
+            }
+
+            for (const pm of r.preemptions) {
+                if (pm.ts < tStart || pm.ts > tEnd) continue;
+                const px = tToX(pm.ts);
+                ctx.fillStyle = 'rgba(233, 69, 96, 0.8)';
+                ctx.beginPath();
+                ctx.moveTo(px - 3, rowY); ctx.lineTo(px + 3, rowY); ctx.lineTo(px, rowY + rowH - 1);
+                ctx.closePath(); ctx.fill();
+            }
+
+            if (r.finishedTs && r.finishedTs >= tStart && r.finishedTs <= tEnd) {
+                const fx = tToX(r.finishedTs);
+                ctx.fillStyle = PHASE_COLORS.finished;
+                ctx.fillRect(fx - 1.5, rowY, 3, rowH - 1);
+            }
+
+            S.hitRects.push({ x: cL, y: rowY, w: cW, h: rowH, reqId, dp, rowIdx: ri + 1 });
+        }
+    }
+
+    // Time axis
+    ctx.strokeStyle = '#555'; ctx.lineWidth = 1;
+    ctx.beginPath(); ctx.moveTo(cL, cB); ctx.lineTo(cR, cB); ctx.stroke();
+    const numTicks = Math.min(Math.floor(cW / 90), 20);
+    const tickStep = timeWindow / numTicks;
+    ctx.fillStyle = '#777'; ctx.font = '10px monospace';
+    ctx.textAlign = 'center'; ctx.textBaseline = 'top';
+    for (let i = 0; i <= numTicks; i++) {
+        const t = tStart + i * tickStep;
+        const x = tToX(t);
+        ctx.beginPath(); ctx.moveTo(x, cB); ctx.lineTo(x, cB + 4); ctx.stroke();
+        ctx.fillText(formatTime(t), x, cB + 6);
+    }
+
+    ctx.fillStyle = '#999'; ctx.font = '12px sans-serif';
+    ctx.textAlign = 'left'; ctx.textBaseline = 'bottom';
+    ctx.fillText('请求调度时间线', cL, cT - 2);
+
+    // Crosshair
+    if (S.crosshairX !== null && S.crosshairX >= cL && S.crosshairX <= cR) {
+        const chX = S.crosshairX;
+        ctx.save();
+        ctx.strokeStyle = 'rgba(255,255,255,0.6)';
+        ctx.lineWidth = 1;
+        ctx.setLineDash([4, 3]);
+        ctx.beginPath(); ctx.moveTo(chX, cT); ctx.lineTo(chX, cB); ctx.stroke();
+        ctx.setLineDash([]);
+        const chTs = tStart + ((chX - cL) / cW) * timeWindow;
+        ctx.fillStyle = 'rgba(233,69,96,0.9)';
+        ctx.fillRect(chX - 36, cT - 14, 72, 14);
+        ctx.fillStyle = '#fff'; ctx.font = 'bold 10px monospace';
+        ctx.textAlign = 'center'; ctx.textBaseline = 'bottom';
+        ctx.fillText(formatTime(chTs), chX, cT - 1);
+        ctx.restore();
+    }
+}
+
+// =====================================================================
+// KV Cache chart
+// =====================================================================
+function drawKVCacheChart() {
+    const W = kvCanvas.width / (window.devicePixelRatio || 1);
+    const H = kvCanvas.height / (window.devicePixelRatio || 1);
+    const ctx = kvCtx;
+    ctx.clearRect(0, 0, W, H);
+
+    const { tStart, tEnd } = getTimeRange();
+    const timeWindow = tEnd - tStart;
+    const cL = MARGIN_LEFT, cR = W - MARGIN_RIGHT, cT = 22, cB = H - MARGIN_BOTTOM;
+    const cW = cR - cL, cH = cB - cT;
+    const tToX = (t) => cL + ((t - tStart) / timeWindow) * cW;
+    const vToY = (v) => cB - v * cH;
+
+    ctx.fillStyle = 'rgba(22, 33, 62, 0.4)';
+    ctx.fillRect(cL, cT, cW, cH);
+
+    ctx.strokeStyle = '#2a2a3e'; ctx.lineWidth = 0.5;
+    for (let pct = 0; pct <= 100; pct += 25) {
+        const y = vToY(pct / 100);
+        ctx.beginPath(); ctx.moveTo(cL, y); ctx.lineTo(cR, y); ctx.stroke();
+        ctx.fillStyle = '#666'; ctx.font = '10px monospace';
+        ctx.textAlign = 'right'; ctx.textBaseline = 'middle';
+        ctx.fillText(pct + '%', cL - 6, y);
+    }
+
+    const dpSize = Math.max(S.dpSize, 1);
+    for (let dp = 0; dp < dpSize; dp++) {
+        const color = DP_LINE_COLORS[dp % DP_LINE_COLORS.length];
+        // Collect all points for this DP rank; include last point before tStart for continuity
+        const allDp = S.kvCache.filter(k => k.dp_rank === dp);
+        const lastBefore = allDp.filter(k => k.ts < tStart).slice(-1)[0];
+        const inRange = allDp.filter(k => k.ts >= tStart && k.ts <= tEnd);
+        let points = lastBefore ? [lastBefore, ...inRange] : inRange;
+
+        // Always draw a line — even if usage is 0
+        if (points.length === 0) {
+            // No data at all — draw a flat 0% line
+            ctx.strokeStyle = color; ctx.lineWidth = 1.5; ctx.globalAlpha = 0.5;
+            ctx.beginPath();
+            ctx.moveTo(cL, vToY(0));
+            ctx.lineTo(cR, vToY(0));
+            ctx.stroke();
+            ctx.globalAlpha = 1.0;
+            continue;
+        }
+
+        // Build extended point list including right-edge extension
+        const extPoints = [];
+        for (let i = 0; i < points.length; i++) {
+            extPoints.push({ x: tToX(Math.max(points[i].ts, tStart)), usage: points[i].usage });
+        }
+        const lastP = points[points.length - 1];
+        extPoints.push({ x: cR, usage: lastP.usage });
+
+        // Draw line segments: red for 100% usage, normal color otherwise
+        const OVERLOAD_THRESH = 0.98; // treat >= 98% as overloaded
+        for (let i = 0; i < extPoints.length - 1; i++) {
+            const p0 = extPoints[i], p1 = extPoints[i + 1];
+            const isOverload = p0.usage >= OVERLOAD_THRESH && p1.usage >= OVERLOAD_THRESH;
+            ctx.strokeStyle = isOverload ? '#e94560' : color;
+            ctx.lineWidth = isOverload ? 2 : 1.5;
+            ctx.beginPath();
+            ctx.moveTo(p0.x, vToY(p0.usage));
+            ctx.lineTo(p1.x, vToY(p1.usage));
+            ctx.stroke();
+        }
+
+        // Fill area under curve — split into normal and overload regions
+        // Normal fill
+        ctx.globalAlpha = 0.08; ctx.fillStyle = color;
+        ctx.beginPath();
+        ctx.moveTo(extPoints[0].x, vToY(extPoints[0].usage));
+        for (let i = 1; i < extPoints.length; i++) {
+            ctx.lineTo(extPoints[i].x, vToY(extPoints[i].usage));
+        }
+        ctx.lineTo(cR, cB);
+        ctx.lineTo(extPoints[0].x, cB);
+        ctx.closePath(); ctx.fill(); ctx.globalAlpha = 1.0;
+
+        // Overload fill (red overlay for 100% segments)
+        for (let i = 0; i < extPoints.length - 1; i++) {
+            const p0 = extPoints[i], p1 = extPoints[i + 1];
+            if (p0.usage >= OVERLOAD_THRESH && p1.usage >= OVERLOAD_THRESH) {
+                ctx.globalAlpha = 0.15; ctx.fillStyle = '#e94560';
+                ctx.beginPath();
+                ctx.moveTo(p0.x, vToY(p0.usage));
+                ctx.lineTo(p1.x, vToY(p1.usage));
+                ctx.lineTo(p1.x, cB);
+                ctx.lineTo(p0.x, cB);
+                ctx.closePath(); ctx.fill();
+                ctx.globalAlpha = 1.0;
+            }
+        }
+    }
+
+    ctx.strokeStyle = '#555'; ctx.lineWidth = 1;
+    ctx.beginPath(); ctx.moveTo(cL, cB); ctx.lineTo(cR, cB); ctx.stroke();
+    const numTicks = Math.min(Math.floor(cW / 90), 20);
+    const tickStep = timeWindow / numTicks;
+    ctx.fillStyle = '#777'; ctx.font = '10px monospace';
+    ctx.textAlign = 'center'; ctx.textBaseline = 'top';
+    for (let i = 0; i <= numTicks; i++) {
+        const t = tStart + i * tickStep; const x = tToX(t);
+        ctx.beginPath(); ctx.moveTo(x, cB); ctx.lineTo(x, cB + 4); ctx.stroke();
+        ctx.fillText(formatTime(t), x, cB + 6);
+    }
+
+    ctx.font = '10px sans-serif'; ctx.textAlign = 'left'; ctx.textBaseline = 'top';
+    let lx = cL + 6;
+    for (let dp = 0; dp < dpSize; dp++) {
+        ctx.fillStyle = DP_LINE_COLORS[dp % DP_LINE_COLORS.length];
+        ctx.fillRect(lx, cT + 3, 10, 7);
+        ctx.fillStyle = '#aaa';
+        ctx.fillText(`DP${dp}`, lx + 14, cT + 2);
+        lx += 54;
+    }
+    lx = cR - dpSize * 170 - 10;
+    for (let dp = 0; dp < dpSize; dp++) {
+        const latest = S.kvCache.filter(k => k.dp_rank === dp).slice(-1)[0];
+        if (latest) {
+            ctx.fillStyle = DP_LINE_COLORS[dp % DP_LINE_COLORS.length];
+            ctx.font = '10px monospace'; ctx.textAlign = 'left';
+            ctx.fillText(`DP${dp}: ${(latest.usage*100).toFixed(1)}% (${latest.num_used_blocks}/${latest.num_gpu_blocks})`, lx, cT + 2);
+            lx += 180;
+        }
+    }
+    ctx.fillStyle = '#999'; ctx.font = '12px sans-serif';
+    ctx.textAlign = 'left'; ctx.textBaseline = 'bottom';
+    ctx.fillText('KV Cache 使用率', cL, cT - 4);
+
+    // Crosshair
+    if (S.crosshairX !== null && S.crosshairX >= cL && S.crosshairX <= cR) {
+        const chX = S.crosshairX;
+        ctx.save();
+        ctx.strokeStyle = 'rgba(255,255,255,0.6)';
+        ctx.lineWidth = 1;
+        ctx.setLineDash([4, 3]);
+        ctx.beginPath(); ctx.moveTo(chX, cT); ctx.lineTo(chX, cB); ctx.stroke();
+        ctx.setLineDash([]);
+        const chTs = tStart + ((chX - cL) / cW) * timeWindow;
+        // Time label at bottom
+        ctx.fillStyle = 'rgba(233,69,96,0.9)';
+        ctx.fillRect(chX - 36, cB + 2, 72, 14);
+        ctx.fillStyle = '#fff'; ctx.font = 'bold 10px monospace';
+        ctx.textAlign = 'center'; ctx.textBaseline = 'top';
+        ctx.fillText(formatTime(chTs), chX, cB + 3);
+
+        // Show KV usage value at crosshair for each DP rank
+        let labelY = cT + 4;
+        for (let dp = 0; dp < dpSize; dp++) {
+            const allDp = S.kvCache.filter(k => k.dp_rank === dp);
+            if (allDp.length === 0) continue;
+            // Find usage at chTs by linear interpolation
+            let usage = null;
+            for (let i = 0; i < allDp.length; i++) {
+                if (allDp[i].ts >= chTs) {
+                    usage = i > 0 ? allDp[i - 1].usage : allDp[i].usage;
+                    break;
+                }
+            }
+            if (usage === null && allDp.length > 0) usage = allDp[allDp.length - 1].usage;
+            if (usage !== null) {
+                const pctStr = (usage * 100).toFixed(1) + '%';
+                const usageY = vToY(usage);
+                // Dot on the line
+                const dpColor = DP_LINE_COLORS[dp % DP_LINE_COLORS.length];
+                ctx.fillStyle = dpColor;
+                ctx.beginPath(); ctx.arc(chX, usageY, 3, 0, Math.PI * 2); ctx.fill();
+                // Label next to crosshair
+                const lblX = chX + 8;
+                ctx.fillStyle = 'rgba(0,0,0,0.7)';
+                ctx.fillRect(lblX - 2, labelY - 1, 52, 14);
+                ctx.fillStyle = usage >= 0.999 ? '#e94560' : dpColor;
+                ctx.font = 'bold 10px monospace';
+                ctx.textAlign = 'left'; ctx.textBaseline = 'top';
+                ctx.fillText(pctStr, lblX, labelY);
+                labelY += 16;
+            }
+        }
+        ctx.restore();
+    }
+}
+
+// =====================================================================
+// Crosshair — synched across both charts
+// =====================================================================
+const chartContainer = document.getElementById('chart-container');
+chartContainer.addEventListener('mousemove', (e) => {
+    // Use schedCanvas position so crosshairX aligns with canvas CSS coords
+    const canvasRect = schedCanvas.getBoundingClientRect();
+    S.crosshairX = e.clientX - canvasRect.left;
+});
+chartContainer.addEventListener('mouseleave', () => {
+    S.crosshairX = null;
+});
+
+// =====================================================================
+// Drag to pan + Ctrl+Wheel to zoom
+// =====================================================================
+let _dragActive = false;
+let _dragStartClientX = 0;
+let _dragStartTimeStart = 0;
+let _dragStartTimeEnd = 0;
+
+chartContainer.addEventListener('mousedown', (e) => {
+    // Only left button, and not on interactive elements
+    if (e.button !== 0) return;
+    const { tStart, tEnd } = getTimeRange();
+    _dragActive = true;
+    _dragStartClientX = e.clientX;
+    _dragStartTimeStart = tStart;
+    _dragStartTimeEnd = tEnd;
+    // Stop auto-scroll when user starts dragging
+    S.autoScroll = false;
+    S.fixedTimeStart = tStart;
+    S.fixedTimeEnd = tEnd;
+    chartContainer.style.cursor = 'grabbing';
+    e.preventDefault();
+});
+
+window.addEventListener('mousemove', (e) => {
+    if (!_dragActive) return;
+    const canvasRect = schedCanvas.getBoundingClientRect();
+    const cW = canvasRect.width - MARGIN_LEFT - MARGIN_RIGHT;
+    if (cW <= 0) return;
+    const timeSpan = _dragStartTimeEnd - _dragStartTimeStart;
+    const dx = e.clientX - _dragStartClientX; // pixels moved
+    const dt = -(dx / cW) * timeSpan; // time shift (drag right = see earlier)
+    S.fixedTimeStart = _dragStartTimeStart + dt;
+    S.fixedTimeEnd = _dragStartTimeEnd + dt;
+});
+
+window.addEventListener('mouseup', () => {
+    if (_dragActive) {
+        _dragActive = false;
+        chartContainer.style.cursor = '';
+    }
+});
+
+chartContainer.addEventListener('wheel', (e) => {
+    if (!e.ctrlKey) return; // Only zoom with Ctrl held
+    e.preventDefault();
+    const { tStart, tEnd } = getTimeRange();
+    const timeSpan = tEnd - tStart;
+
+    // Zoom factor: scroll up = zoom in (smaller window), scroll down = zoom out
+    const zoomFactor = e.deltaY > 0 ? 1.2 : 1 / 1.2;
+    const newSpan = Math.max(1, Math.min(3600, timeSpan * zoomFactor));
+
+    // Zoom centered on mouse position
+    const canvasRect = schedCanvas.getBoundingClientRect();
+    const mouseX = e.clientX - canvasRect.left;
+    const cL = MARGIN_LEFT, cR = canvasRect.width - MARGIN_RIGHT;
+    const cW = cR - cL;
+    const mouseRatio = Math.max(0, Math.min(1, (mouseX - cL) / cW));
+
+    // The timestamp under the mouse should stay fixed
+    const mouseTs = tStart + mouseRatio * timeSpan;
+    const newStart = mouseTs - mouseRatio * newSpan;
+    const newEnd = newStart + newSpan;
+
+    S.autoScroll = false;
+    S.fixedTimeStart = newStart;
+    S.fixedTimeEnd = newEnd;
+    document.getElementById('timeWindow').value = Math.ceil(newSpan);
+}, { passive: false });
+
+// =====================================================================
+// Tooltip
+// =====================================================================
+schedCanvas.addEventListener('mousemove', (e) => {
+    const rect = schedCanvas.getBoundingClientRect();
+    const mx = e.clientX - rect.left, my = e.clientY - rect.top;
+    let found = null;
+    for (const hr of S.hitRects) {
+        if (mx >= hr.x && mx <= hr.x + hr.w && my >= hr.y && my <= hr.y + hr.h) { found = hr; break; }
+    }
+    if (found) {
+        schedCanvas.style.cursor = 'pointer';
+        const r = S.requests.get(found.reqId);
+        if (r) {
+            let html = `<b>行号:</b> ${found.rowIdx} &nbsp; <b>请求 ID:</b> ${found.reqId.length > 24 ? found.reqId.substring(0,24)+'...' : found.reqId}<br>`;
+            html += `<b>DP Rank:</b> ${r.dpRank}<br>`;
+            html += `<b>到达时间:</b> ${formatTime(r.arrivedTs)}<br>`;
+            if (r.finishedTs) {
+                html += `<b>完成时间:</b> ${formatTime(r.finishedTs)}`;
+                if (r.finishReason) html += ` (${r.finishReason})`;
+                html += `<br><b>总延迟:</b> ${(r.finishedTs - r.arrivedTs).toFixed(3)}s<br>`;
+            } else {
+                html += `<b>状态:</b> <span style="color:#4ecca3">运行中</span><br>`;
+                if (r.lastPhase) html += `<b>当前阶段:</b> ${r.lastPhase}<br>`;
+            }
+            // Compute per-phase durations
+            let prefillDur = 0, decodeDur = 0, recomputeDur = 0, recomputeCount = 0;
+            for (const ph of r.phases) {
+                const dur = ph.end - ph.start;
+                if (ph.phase === 'prefill') prefillDur += dur;
+                else if (ph.phase === 'decode') decodeDur += dur;
+                else if (ph.phase === 'recompute') { recomputeDur += dur; recomputeCount++; }
+            }
+            // Include ongoing phase
+            if (r.lastPhaseStart && !r.finishedTs) {
+                const ongoingDur = tNow() - r.lastPhaseStart;
+                if (r.lastPhase === 'prefill') prefillDur += ongoingDur;
+                else if (r.lastPhase === 'decode') decodeDur += ongoingDur;
+                else if (r.lastPhase === 'recompute') { recomputeDur += ongoingDur; recomputeCount++; }
+            }
+            // TTFT
+            const ttft = r.firstDecodeTs ? (r.firstDecodeTs - r.arrivedTs) : null;
+            html += `<hr style="border-color:#444;margin:4px 0">`;
+            // Prefill stats
+            html += `<b style="color:#4ecca3">▶ Prefill</b><br>`;
+            html += `&nbsp;&nbsp;Token数: ${r.prefillTokens}`;
+            if (prefillDur > 0) {
+                html += ` | 耗时: ${prefillDur.toFixed(3)}s | 速度: ${(r.prefillTokens/prefillDur).toFixed(1)} tok/s`;
+            }
+            html += `<br>`;
+            if (ttft !== null) html += `&nbsp;&nbsp;首Token时延(TTFT): ${ttft.toFixed(3)}s<br>`;
+            // Decode stats
+            html += `<b style="color:#f9c74f">▶ Decode</b><br>`;
+            html += `&nbsp;&nbsp;Token数: ${r.decodeTokens}`;
+            if (decodeDur > 0) {
+                html += ` | 耗时: ${decodeDur.toFixed(1)}s | 速度: ${(r.decodeTokens/decodeDur).toFixed(1)} tok/s`;
+            }
+            html += `<br>`;
+            // Preemption & Recompute
+            html += `<b style="color:#e94560">▶ Preempt/Recompute</b><br>`;
+            html += `&nbsp;&nbsp;Preempted: ${r.preemptions.length}x`;
+            html += ` | Recompute: ${recomputeCount}x`;
+            if (recomputeDur > 0) html += `(耗时 ${recomputeDur.toFixed(3)}s)`;
+            html += `<br>`;
+            tooltipEl.innerHTML = html;
+            tooltipEl.style.display = 'block';
+            let tx = e.clientX + 14, ty = e.clientY + 14;
+            if (tx + 360 > window.innerWidth) tx = e.clientX - 360;
+            if (ty + 200 > window.innerHeight) ty = e.clientY - 200;
+            tooltipEl.style.left = tx + 'px';
+            tooltipEl.style.top = ty + 'px';
+            return;
+        }
+    }
+    schedCanvas.style.cursor = 'default';
+    tooltipEl.style.display = 'none';
+});
+schedCanvas.addEventListener('mouseleave', () => { schedCanvas.style.cursor = 'default'; tooltipEl.style.display = 'none'; });
+
+// =====================================================================
+// Click to open detail modal
+// =====================================================================
+schedCanvas.addEventListener('click', (e) => {
+    const rect = schedCanvas.getBoundingClientRect();
+    const mx = e.clientX - rect.left, my = e.clientY - rect.top;
+    let found = null;
+    for (const hr of S.hitRects) {
+        if (mx >= hr.x && mx <= hr.x + hr.w && my >= hr.y && my <= hr.y + hr.h) { found = hr; break; }
+    }
+    if (found) {
+        const r = S.requests.get(found.reqId);
+        if (r) openReqModal(found.reqId, r, found.rowIdx);
+    }
+});
+
+function openReqModal(reqId, r, rowIdx) {
+    _modalReqId = reqId; _modalReq = r; _modalRowIdx = rowIdx;
+    const modal = document.getElementById('reqModal');
+    const canvas = document.getElementById('modal-canvas');
+    const ctx = canvas.getContext('2d');
+    const infoEl = document.getElementById('modalInfo');
+    const isFullscreen = document.querySelector('.modal-box').classList.contains('fullscreen');
+    document.getElementById('modalTitle').textContent = `请求详情 — 行 ${rowIdx}`;
+
+    // Compute time range for this request
+    const t_now = tNow();
+    const reqStart = r.arrivedTs;
+    const reqEnd = r.finishedTs || t_now;
+    const span = reqEnd - reqStart;
+    const tStart = reqStart - span * 0.05;
+    const tEnd = reqEnd + span * 0.05;
+    const totalSpan = tEnd - tStart;
+
+    // Canvas sizing
+    const dpr = window.devicePixelRatio || 1;
+    const boxEl = document.querySelector('.modal-box');
+    const W = isFullscreen ? (window.innerWidth - 40) : Math.min(1160, window.innerWidth * 0.85);
+    const H = isFullscreen ? Math.max(200, window.innerHeight - 300) : 120;
+    canvas.width = W * dpr;
+    canvas.height = H * dpr;
+    canvas.style.width = W + 'px';
+    canvas.style.height = H + 'px';
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    ctx.clearRect(0, 0, W, H);
+
+    const mL = 60, mR = 16, mT = 28, mB = 26;
+    const cL = mL, cR = W - mR, cT = mT, cB = H - mB;
+    const cW = cR - cL, cH = cB - cT;
+    const barH = Math.min(cH - 4, isFullscreen ? 60 : 32);
+    const barY = cT + (cH - barH) / 2;
+    const tToX = (t) => cL + ((t - tStart) / totalSpan) * cW;
+
+    // Background
+    ctx.fillStyle = 'rgba(22, 33, 62, 0.4)';
+    ctx.fillRect(cL, cT, cW, cH);
+
+    // Phase bars
+    for (const ph of r.phases) {
+        const x1 = tToX(ph.start), x2 = tToX(ph.end);
+        ctx.fillStyle = PHASE_COLORS[ph.phase] || '#888';
+        ctx.fillRect(x1, barY, Math.max(x2 - x1, 2), barH);
+        // Phase label if wide enough
+        if (x2 - x1 > 30) {
+            ctx.fillStyle = '#111';
+            ctx.font = `bold ${isFullscreen ? 14 : 10}px sans-serif`;
+            ctx.textAlign = 'center';
+            ctx.textBaseline = 'middle';
+            const label = ph.phase + (x2 - x1 > 80 ? ` (${(ph.end - ph.start).toFixed(2)}s)` : '');
+            ctx.fillText(label, (x1 + x2) / 2, barY + barH / 2);
+        }
+    }
+
+    // Ongoing phase
+    if (r.lastPhaseStart && !r.finishedTs) {
+        const ps = tToX(r.lastPhaseStart), pe = tToX(t_now);
+        ctx.fillStyle = PHASE_COLORS[r.lastPhase] || '#888';
+        ctx.globalAlpha = 0.55;
+        ctx.fillRect(ps, barY, pe - ps, barH);
+        ctx.globalAlpha = 1.0;
+    }
+
+    // Preemption markers
+    for (const pm of r.preemptions) {
+        const px = tToX(pm.ts);
+        ctx.fillStyle = '#e94560';
+        ctx.beginPath();
+        ctx.moveTo(px - 5, barY - 2); ctx.lineTo(px + 5, barY - 2); ctx.lineTo(px, barY + barH + 2);
+        ctx.closePath(); ctx.fill();
+        ctx.fillStyle = '#fff'; ctx.font = '8px monospace'; ctx.textAlign = 'center'; ctx.textBaseline = 'bottom';
+        ctx.fillText('Preempt', px, barY - 3);
+    }
+
+    // Arrival marker
+    const ax = tToX(r.arrivedTs);
+    ctx.strokeStyle = '#4ecca3'; ctx.lineWidth = 2;
+    ctx.setLineDash([3, 2]);
+    ctx.beginPath(); ctx.moveTo(ax, cT); ctx.lineTo(ax, cB); ctx.stroke();
+    ctx.setLineDash([]);
+    ctx.fillStyle = '#4ecca3'; ctx.font = '9px sans-serif';
+    ctx.textAlign = 'center'; ctx.textBaseline = 'bottom';
+    ctx.fillText('到达', ax, cT - 1);
+
+    // Finish marker
+    if (r.finishedTs) {
+        const fx = tToX(r.finishedTs);
+        ctx.strokeStyle = '#5e9cff'; ctx.lineWidth = 2;
+        ctx.setLineDash([3, 2]);
+        ctx.beginPath(); ctx.moveTo(fx, cT); ctx.lineTo(fx, cB); ctx.stroke();
+        ctx.setLineDash([]);
+        ctx.fillStyle = '#5e9cff'; ctx.font = '9px sans-serif';
+        ctx.textAlign = 'center'; ctx.textBaseline = 'bottom';
+        ctx.fillText('完成', fx, cT - 1);
+    }
+
+    // TTFT marker
+    if (r.firstDecodeTs) {
+        const fx = tToX(r.firstDecodeTs);
+        ctx.strokeStyle = '#f9c74f'; ctx.lineWidth = 1.5;
+        ctx.setLineDash([2, 2]);
+        ctx.beginPath(); ctx.moveTo(fx, cT); ctx.lineTo(fx, cB); ctx.stroke();
+        ctx.setLineDash([]);
+        ctx.fillStyle = '#f9c74f'; ctx.font = '9px sans-serif';
+        ctx.textAlign = 'center'; ctx.textBaseline = 'top';
+        ctx.fillText('TTFT', fx, cB + 1);
+    }
+
+    // Time axis
+    ctx.strokeStyle = '#555'; ctx.lineWidth = 1;
+    ctx.beginPath(); ctx.moveTo(cL, cB); ctx.lineTo(cR, cB); ctx.stroke();
+    const numTicks = Math.min(Math.floor(cW / 80), 12);
+    const tickStep = totalSpan / numTicks;
+    ctx.fillStyle = '#777'; ctx.font = '9px monospace';
+    ctx.textAlign = 'center'; ctx.textBaseline = 'top';
+    for (let i = 0; i <= numTicks; i++) {
+        const t = tStart + i * tickStep;
+        const x = tToX(t);
+        ctx.beginPath(); ctx.moveTo(x, cB); ctx.lineTo(x, cB + 3); ctx.stroke();
+        ctx.fillText(formatTime(t), x, cB + 5);
+    }
+
+    // Y-axis label
+    ctx.fillStyle = '#999'; ctx.font = '11px sans-serif';
+    ctx.textAlign = 'right'; ctx.textBaseline = 'middle';
+    ctx.fillText(`#${rowIdx}`, cL - 8, barY + barH / 2);
+
+    // Legend
+    ctx.font = '10px sans-serif'; ctx.textAlign = 'left'; ctx.textBaseline = 'top';
+    let lx = cL;
+    for (const [key, color] of Object.entries(PHASE_COLORS)) {
+        ctx.fillStyle = color;
+        ctx.fillRect(lx, 4, 12, 8);
+        ctx.fillStyle = '#aaa';
+        ctx.fillText(key, lx + 16, 3);
+        lx += ctx.measureText(key).width + 30;
+    }
+
+    // Build info panel
+    let prefillDur = 0, decodeDur = 0, recomputeDur = 0, recomputeCount = 0;
+    for (const ph of r.phases) {
+        const dur = ph.end - ph.start;
+        if (ph.phase === 'prefill') prefillDur += dur;
+        else if (ph.phase === 'decode') decodeDur += dur;
+        else if (ph.phase === 'recompute') { recomputeDur += dur; recomputeCount++; }
+    }
+    if (r.lastPhaseStart && !r.finishedTs) {
+        const od = t_now - r.lastPhaseStart;
+        if (r.lastPhase === 'prefill') prefillDur += od;
+        else if (r.lastPhase === 'decode') decodeDur += od;
+        else if (r.lastPhase === 'recompute') { recomputeDur += od; recomputeCount++; }
+    }
+    const ttft = r.firstDecodeTs ? (r.firstDecodeTs - r.arrivedTs) : null;
+    const totalLat = (r.finishedTs || t_now) - r.arrivedTs;
+
+    infoEl.innerHTML = `
+        <div class="info-col">
+            <b>请求 ID:</b> ${reqId}<br>
+            <b>DP Rank:</b> ${r.dpRank} &nbsp; <b>行号:</b> ${rowIdx}<br>
+            <b>到达:</b> ${formatTime(r.arrivedTs)}<br>
+            <b>完成:</b> ${r.finishedTs ? formatTime(r.finishedTs) + (r.finishReason ? ' ('+r.finishReason+')' : '') : '<span style="color:#4ecca3">运行中</span>'}<br>
+            <b>总延迟:</b> ${totalLat.toFixed(3)}s
+        </div>
+        <div class="info-col">
+            <b style="color:#4ecca3">▶ Prefill</b><br>
+            Token数: ${r.prefillTokens}
+            ${prefillDur > 0 ? ` | 耗时: ${prefillDur.toFixed(3)}s | ${(r.prefillTokens/prefillDur).toFixed(1)} tok/s` : ''}<br>
+            ${ttft !== null ? `TTFT: ${ttft.toFixed(3)}s` : 'TTFT: -'}
+        </div>
+        <div class="info-col">
+            <b style="color:#f9c74f">▶ Decode</b><br>
+            Token数: ${r.decodeTokens}
+            ${decodeDur > 0 ? ` | 耗时: ${decodeDur.toFixed(1)}s | ${(r.decodeTokens/decodeDur).toFixed(1)} tok/s` : ''}<br>
+            ${r.decodeTokens > 0 && decodeDur > 0 ? `TPOT: ${(decodeDur/r.decodeTokens*1000).toFixed(1)}ms` : 'TPOT: -'}
+        </div>
+        <div class="info-col">
+            <b style="color:#e94560">▶ Preempt/Recompute</b><br>
+            Preempted: ${r.preemptions.length}x<br>
+            Recompute: ${recomputeCount}x
+            ${recomputeDur > 0 ? ` (耗时 ${recomputeDur.toFixed(3)}s)` : ''}
+        </div>`;
+
+    modal.classList.add('active');
+}
+
+// --- Modal: close ---
+function closeModal() {
+    const modal = document.getElementById('reqModal');
+    modal.classList.remove('active');
+    document.querySelector('.modal-box').classList.remove('fullscreen');
+}
+document.getElementById('modalClose').addEventListener('click', closeModal);
+document.getElementById('reqModal').addEventListener('click', (e) => {
+    if (e.target === e.currentTarget) closeModal();
+});
+document.addEventListener('keydown', (e) => {
+    if (e.key === 'Escape') closeModal();
+});
+
+// --- Modal: fullscreen toggle ---
+let _modalReqId = null, _modalReq = null, _modalRowIdx = null;
+document.getElementById('modalFullscreen').addEventListener('click', () => {
+    const box = document.querySelector('.modal-box');
+    box.classList.toggle('fullscreen');
+    // Re-render canvas at new size
+    if (_modalReqId && _modalReq) {
+        setTimeout(() => openReqModal(_modalReqId, _modalReq, _modalRowIdx), 50);
+    }
+});
+
+// --- Modal: download image ---
+document.getElementById('modalDownload').addEventListener('click', () => {
+    const canvas = document.getElementById('modal-canvas');
+    // Create a temp canvas combining the chart + info text
+    const infoEl = document.getElementById('modalInfo');
+    const dpr = window.devicePixelRatio || 1;
+    const srcW = canvas.width, srcH = canvas.height;
+    // Render info as extra rows below
+    const lineH = 18 * dpr;
+    const infoLines = infoEl.innerText.split('\n').filter(l => l.trim());
+    const extraH = (infoLines.length + 2) * lineH;
+    const tmpCanvas = document.createElement('canvas');
+    tmpCanvas.width = srcW;
+    tmpCanvas.height = srcH + extraH;
+    const tctx = tmpCanvas.getContext('2d');
+    // Background
+    tctx.fillStyle = '#1a1a2e';
+    tctx.fillRect(0, 0, tmpCanvas.width, tmpCanvas.height);
+    // Draw original chart
+    tctx.drawImage(canvas, 0, 0);
+    // Draw info text
+    tctx.fillStyle = '#ccc';
+    tctx.font = `${12 * dpr}px sans-serif`;
+    let ty = srcH + lineH;
+    for (const line of infoLines) {
+        tctx.fillText(line, 16 * dpr, ty);
+        ty += lineH;
+    }
+    // Trigger download
+    const link = document.createElement('a');
+    const title = document.getElementById('modalTitle').textContent.replace(/\s+/g, '_');
+    link.download = `${title}_${new Date().toISOString().slice(0,19).replace(/:/g,'-')}.png`;
+    link.href = tmpCanvas.toDataURL('image/png');
+    link.click();
+});
+
+// =====================================================================
+// Engine Config Bar
+// =====================================================================
+function updateConfigBar() {
+    const c = S.engineConfig;
+    if (!c) return;
+    const bar = document.getElementById('configBar');
+    bar.classList.add('visible');
+    const set = (id, val) => {
+        const el = document.getElementById(id);
+        if (el) el.textContent = val !== null && val !== undefined ? String(val) : '-';
+    };
+    set('cfgDp', c.dp_size);
+    set('cfgTp', c.tp_size);
+    set('cfgPp', c.pp_size);
+    set('cfgEP', c.enable_expert_parallel);
+    set('cfgMML', c.max_model_len);
+    set('cfgMBT', c.max_num_batched_tokens);
+    set('cfgMPP', c.max_long_partial_prefills);
+    set('cfgMNS', c.max_num_seqs);
+    set('cfgCP', c.enable_chunked_prefill);
+    set('cfgDtype', c.dtype);
+    set('cfgKVDtype', c.kv_cache_dtype);
+    set('cfgGMU', c.gpu_memory_utilization);
+}
+
+// =====================================================================
+// State reset (for vis_reset event or fresh load)
+// =====================================================================
+function resetState() {
+    S.requests.clear();
+    S.dpRequests.clear();
+    S.kvCache.length = 0;
+    S.waves.length = 0;
+    S.iterations.length = 0;
+    S.currentWave = {};
+    S.timeOrigin = null;
+    S.eventCount = 0;
+    S.numWaiting = 0;
+    S.numRunning = 0;
+    S.numScheduled = 0;
+    S.tputAccumPrompt = 0;
+    S.tputAccumGen = 0;
+    S.tputLastTime = null;
+    S.lastPromptTput = 0;
+    S.lastGenTput = 0;
+    S.lastPrefixCacheHitRate = -1;
+    S.stepCount = 0;
+    S.maxWave = 0;
+    S.peakConcurrent = 0;
+    S.autoScroll = true;
+    S.fixedTimeStart = null;
+    S.fixedTimeEnd = null;
+    S.hitRects.length = 0;
+    S.engineConfig = null;
+    document.getElementById('configBar').classList.remove('visible');
+}
+
+// =====================================================================
+// Download / Upload / Replay
+// =====================================================================
+document.getElementById('downloadLogBtn').addEventListener('click', () => {
+    window.location.href = '/api/download';
+});
+
+document.getElementById('logFileInput').addEventListener('change', async (e) => {
+    const file = e.target.files[0];
+    if (!file) return;
+    const formData = new FormData();
+    formData.append('file', file);
+    try {
+        const resp = await fetch('/api/upload', { method: 'POST', body: formData });
+        const result = await resp.json();
+        if (result.status === 'ok') {
+            console.log(`Loaded ${result.events_loaded} events from file`);
+        } else {
+            alert('加载失败: ' + (result.error || '未知错误'));
+        }
+    } catch(err) {
+        alert('上传失败: ' + err.message);
+    }
+    e.target.value = '';  // allow re-selecting same file
+});
+
+function enterReplaySnapshot() {
+    // Collect all events with timestamps for replay
+    const allEvents = [];
+    // Re-extract from current state: we store raw events for replay
+    // Actually, the server sends all events again - they are already processed.
+    // For replay, we need a list of events sorted by ts.
+    // Gather timestamps from the state we already built.
+    let tsMin = Infinity, tsMax = -Infinity;
+    for (const [, r] of S.requests) {
+        if (r.arrivedTs < tsMin) tsMin = r.arrivedTs;
+        const end = r.finishedTs || r.arrivedTs;
+        if (end > tsMax) tsMax = end;
+    }
+    for (const kv of S.kvCache) {
+        if (kv.ts < tsMin) tsMin = kv.ts;
+        if (kv.ts > tsMax) tsMax = kv.ts;
+    }
+    if (tsMin === Infinity) return;
+
+    S.replayTsMin = tsMin;
+    S.replayTsMax = tsMax;
+    S.replayCurrentTs = tsMax;
+    S.replayMode = true;
+
+    // Show all data (snapshot mode) — set view range to full
+    const span = Math.max(tsMax - tsMin + 2, 5);
+    document.getElementById('timeWindow').value = Math.ceil(span);
+    S.autoScroll = false;
+    S.fixedTimeStart = tsMin - 1;
+    S.fixedTimeEnd = tsMax + 1;
+    S.renderPaused = false;
+    document.getElementById('pauseBtn').textContent = '暂停';
+
+    // Show replay bar
+    document.getElementById('replayBar').classList.add('visible');
+    document.getElementById('replayProgress').value = 1000;
+    updateReplayTimeLabel();
+    resize(); drawScheduleChart(); drawKVCacheChart(); updateStats();
+}
+
+// =====================================================================
+// Replay playback engine
+// =====================================================================
+// For replay, we need to re-process events from scratch up to a given time.
+// We store the raw event list when loading a file.
+let _replayRawEvents = [];
+
+// Override upload to also capture raw events for replay
+const _origProcessEvent = processEvent;
+
+// We intercept vis_load_complete to capture events for replay
+// The server sends vis_reset then all events then vis_load_complete.
+// We capture events between vis_reset and vis_load_complete.
+let _capturingForReplay = false;
+
+// Wrap the websocket message handler to capture raw events
+function processEventWithCapture(ev) {
+    if (ev.event === 'vis_reset') {
+        _capturingForReplay = true;
+        _replayRawEvents = [];
+    }
+    if (_capturingForReplay && ev.event !== 'vis_reset' && ev.event !== 'vis_load_complete') {
+        _replayRawEvents.push(ev);
+    }
+    if (ev.event === 'vis_load_complete') {
+        _capturingForReplay = false;
+    }
+    _origProcessEvent(ev);
+}
+
+// Replay to a specific timestamp: re-process only events up to that ts
+function replayToTimestamp(targetTs) {
+    if (_replayRawEvents.length === 0) return;
+    // Clear state and reprocess events up to targetTs
+    resetState();
+    let lastTs = null;
+    for (const ev of _replayRawEvents) {
+        if (ev.ts && ev.ts > targetTs) break;
+        _origProcessEvent(ev);
+        lastTs = ev.ts;
+    }
+    S.replayCurrentTs = targetTs;
+
+    // Set view range
+    const span = Math.max(targetTs - S.replayTsMin + 2, 5);
+    document.getElementById('timeWindow').value = Math.ceil(span);
+    S.autoScroll = false;
+    S.fixedTimeStart = S.replayTsMin - 1;
+    S.fixedTimeEnd = targetTs + 1;
+
+    updateReplayTimeLabel();
+    resize(); drawScheduleChart(); drawKVCacheChart(); updateStats();
+}
+
+function updateReplayTimeLabel() {
+    const label = document.getElementById('replayTimeLabel');
+    if (!S.replayTsMin || !S.replayTsMax) { label.textContent = '--:--:-- / --:--:--'; return; }
+    const cur = S.replayCurrentTs || S.replayTsMin;
+    const elapsed = Math.max(0, cur - S.replayTsMin);
+    const total = Math.max(0, S.replayTsMax - S.replayTsMin);
+    const fmt = (sec) => {
+        const m = Math.floor(sec / 60);
+        const s = Math.floor(sec % 60);
+        const ms = Math.floor((sec % 1) * 10);
+        return `${m}:${String(s).padStart(2,'0')}.${ms}`;
+    };
+    label.textContent = `${fmt(elapsed)} / ${fmt(total)}`;
+}
+
+document.getElementById('replayPlayBtn').addEventListener('click', () => {
+    if (!S.replayMode || _replayRawEvents.length === 0) return;
+    S.replayPlaying = !S.replayPlaying;
+    const btn = document.getElementById('replayPlayBtn');
+    if (S.replayPlaying) {
+        btn.textContent = '⏸ 暂停';
+        btn.classList.add('active');
+        // Start from current position
+        if (!S.replayCurrentTs || S.replayCurrentTs >= S.replayTsMax) {
+            S.replayCurrentTs = S.replayTsMin;
+        }
+        startReplayTimer();
+    } else {
+        btn.textContent = '▶ 播放';
+        btn.classList.remove('active');
+        stopReplayTimer();
+    }
+});
+
+function startReplayTimer() {
+    stopReplayTimer();
+    const interval = 50; // ms between updates
+    S.replayTimerId = setInterval(() => {
+        if (!S.replayPlaying) { stopReplayTimer(); return; }
+        const totalDur = S.replayTsMax - S.replayTsMin;
+        // Advance by speed * real_interval
+        const advance = S.replaySpeed * (interval / 1000);
+        S.replayCurrentTs = Math.min(S.replayCurrentTs + advance, S.replayTsMax);
+        replayToTimestamp(S.replayCurrentTs);
+
+        // Update progress slider
+        const pct = totalDur > 0 ? ((S.replayCurrentTs - S.replayTsMin) / totalDur) : 1;
+        document.getElementById('replayProgress').value = Math.round(pct * 1000);
+
+        if (S.replayCurrentTs >= S.replayTsMax) {
+            S.replayPlaying = false;
+            document.getElementById('replayPlayBtn').textContent = '▶ 播放';
+            document.getElementById('replayPlayBtn').classList.remove('active');
+            stopReplayTimer();
+        }
+    }, interval);
+}
+
+function stopReplayTimer() {
+    if (S.replayTimerId) { clearInterval(S.replayTimerId); S.replayTimerId = null; }
+}
+
+// Speed buttons
+document.querySelectorAll('.speed-btns button').forEach(btn => {
+    btn.addEventListener('click', () => {
+        document.querySelectorAll('.speed-btns button').forEach(b => b.classList.remove('active'));
+        btn.classList.add('active');
+        S.replaySpeed = parseInt(btn.dataset.speed) || 1;
+    });
+});
+
+// Progress bar drag
+document.getElementById('replayProgress').addEventListener('input', (e) => {
+    if (!S.replayMode || !S.replayTsMin || !S.replayTsMax) return;
+    const pct = parseInt(e.target.value) / 1000;
+    const totalDur = S.replayTsMax - S.replayTsMin;
+    const targetTs = S.replayTsMin + pct * totalDur;
+    // Pause during drag
+    if (S.replayPlaying) {
+        S.replayPlaying = false;
+        document.getElementById('replayPlayBtn').textContent = '▶ 播放';
+        document.getElementById('replayPlayBtn').classList.remove('active');
+        stopReplayTimer();
+    }
+    replayToTimestamp(targetTs);
+});
+
+// Exit replay mode
+document.getElementById('replayExitBtn').addEventListener('click', () => {
+    S.replayMode = false;
+    S.replayPlaying = false;
+    stopReplayTimer();
+    _replayRawEvents = [];
+    document.getElementById('replayBar').classList.remove('visible');
+    document.getElementById('replayPlayBtn').textContent = '▶ 播放';
+    document.getElementById('replayPlayBtn').classList.remove('active');
+    // Resume live mode
+    S.autoScroll = true;
+    S.fixedTimeStart = null;
+    S.fixedTimeEnd = null;
+    S.renderPaused = false;
+    document.getElementById('pauseBtn').textContent = '暂停';
+});
+
+// =====================================================================
+// Stats
+// =====================================================================
+function updateStats() {
+    const now = tNow();
+    let finished = 0, doneEos = 0, doneLen = 0, doneAbort = 0;
+    let totalPreempt = 0, totalRecompute = 0;
+    let sumTTFT = 0, countTTFT = 0;
+    let sumTPOT = 0, countTPOT = 0;
+
+    for (const [, r] of S.requests) {
+        totalPreempt += r.preemptions.length;
+
+        // Count recompute phases
+        for (const ph of r.phases) {
+            if (ph.phase === 'recompute') totalRecompute++;
+        }
+
+        if (r.finishedTs) {
+            finished++;
+            const reason = (r.finishReason || '').toLowerCase();
+            if (reason === 'stop') doneEos++;
+            else if (reason === 'length') doneLen++;
+            else if (reason === 'abort') doneAbort++;
+        }
+
+        // TTFT
+        if (r.firstDecodeTs) {
+            sumTTFT += r.firstDecodeTs - r.arrivedTs;
+            countTTFT++;
+        }
+
+        // TPOT: per-request decode duration / decode tokens
+        if (r.decodeTokens > 0) {
+            let decodeDur = 0;
+            for (const ph of r.phases) {
+                if (ph.phase === 'decode') decodeDur += ph.end - ph.start;
+            }
+            if (r.lastPhase === 'decode' && r.lastPhaseStart && !r.finishedTs) {
+                decodeDur += now - r.lastPhaseStart;
+            }
+            if (decodeDur > 0) {
+                sumTPOT += decodeDur / r.decodeTokens;
+                countTPOT++;
+            }
+        }
+    }
+
+    const total = S.requests.size;
+    const avgTTFT = countTTFT > 0 ? (sumTTFT / countTTFT) : 0;
+    const avgTPOT = countTPOT > 0 ? (sumTPOT / countTPOT) : 0;
+
+    // Throughput (vLLM-compatible: tokens since last update / elapsed)
+    if (S.tputLastTime === null) S.tputLastTime = now;
+    const tputDelta = now - S.tputLastTime;
+    if (tputDelta >= 2.0) {  // update every ~2s like vLLM's log interval
+        S.lastPromptTput = tputDelta > 0 ? S.tputAccumPrompt / tputDelta : 0;
+        S.lastGenTput = tputDelta > 0 ? S.tputAccumGen / tputDelta : 0;
+        S.tputAccumPrompt = 0;
+        S.tputAccumGen = 0;
+        S.tputLastTime = now;
+    }
+
+    // KV cache usage — use latest value
+    const latestKV = S.kvCache.length > 0 ? S.kvCache[S.kvCache.length - 1] : null;
+    const kvUsagePct = latestKV ? (latestKV.usage * 100) : 0;
+
+    // Uptime
+    let uptimeStr = '-';
+    if (S.timeOrigin !== null) {
+        let ut = now - S.timeOrigin;
+        const h = Math.floor(ut / 3600);
+        const m = Math.floor((ut % 3600) / 60);
+        const s = Math.floor(ut % 60);
+        uptimeStr = `${h}:${String(m).padStart(2,'0')}:${String(s).padStart(2,'0')}`;
+    }
+
+    document.getElementById('totalReqs').textContent = total;
+    document.getElementById('scheduledReqs').textContent = S.numScheduled;
+    document.getElementById('runningReqs').textContent = S.numRunning;
+    document.getElementById('waitingReqs').textContent = S.numWaiting;
+    document.getElementById('finishedReqs').textContent = finished;
+    document.getElementById('doneEos').textContent = doneEos;
+    document.getElementById('doneLen').textContent = doneLen;
+    document.getElementById('doneAbort').textContent = doneAbort;
+    document.getElementById('stepCount').textContent = S.stepCount;
+    document.getElementById('waveCount').textContent = S.maxWave;
+    document.getElementById('preemptCount').textContent = totalPreempt;
+    document.getElementById('recomputeCount').textContent = totalRecompute;
+    document.getElementById('avgTTFT').textContent = countTTFT > 0 ? avgTTFT.toFixed(3) + 's' : '-';
+    document.getElementById('avgTPOT').textContent = countTPOT > 0 ? (avgTPOT * 1000).toFixed(1) + 'ms' : '-';
+    document.getElementById('peakConc').textContent = S.peakConcurrent;
+    document.getElementById('promptTput').textContent = S.lastPromptTput > 0 ? S.lastPromptTput.toFixed(1) + ' tok/s' : '0.0 tok/s';
+    document.getElementById('genTput').textContent = S.lastGenTput > 0 ? S.lastGenTput.toFixed(1) + ' tok/s' : '0.0 tok/s';
+    document.getElementById('kvUsage').textContent = latestKV ? kvUsagePct.toFixed(1) + '%' : '-';
+    document.getElementById('cacheHit').textContent = S.lastPrefixCacheHitRate >= 0 ? (S.lastPrefixCacheHitRate * 100).toFixed(1) + '%' : '0.0%';
+    document.getElementById('uptime').textContent = uptimeStr;
+}
+
+// =====================================================================
+// Render loop
+// =====================================================================
+let fc = 0;
+function renderLoop() {
+    if (!S.renderPaused && !S.replayPlaying) { resize(); drawScheduleChart(); drawKVCacheChart(); }
+    if (++fc % 10 === 0 && !S.replayPlaying) updateStats();
+    requestAnimationFrame(renderLoop);
+}
+
+// =====================================================================
+// Controls
+// =====================================================================
+document.getElementById('pauseBtn').addEventListener('click', () => {
+    S.renderPaused = !S.renderPaused;
+    document.getElementById('pauseBtn').textContent = S.renderPaused ? '恢复' : '暂停';
+    document.getElementById('pauseBtn').className = S.renderPaused ? 'secondary' : '';
+    if (!S.renderPaused) { S.autoScroll = true; S.fixedTimeStart = null; S.fixedTimeEnd = null; }
+});
+
+document.getElementById('resetBtn').addEventListener('click', () => {
+    doReset();
+    S.renderPaused = false;
+    document.getElementById('pauseBtn').textContent = '暂停';
+    document.getElementById('pauseBtn').className = '';
+});
+
+document.getElementById('resetPauseBtn').addEventListener('click', () => {
+    if (S.renderPaused) {
+        // Currently paused → resume with auto-scroll
+        S.renderPaused = false; S.autoScroll = true;
+        S.fixedTimeStart = null; S.fixedTimeEnd = null;
+        document.getElementById('pauseBtn').textContent = '暂停';
+        document.getElementById('pauseBtn').className = '';
+    } else {
+        // Compute optimal time range and freeze
+        let tMin = Infinity, tMax = -Infinity;
+        for (const [, r] of S.requests) {
+            if (r.arrivedTs < tMin) tMin = r.arrivedTs;
+            const endTs = r.finishedTs || tNow();
+            if (endTs > tMax) tMax = endTs;
+        }
+        if (tMin !== Infinity) {
+            const span = Math.max(tMax - tMin + 2, 5);
+            document.getElementById('timeWindow').value = Math.ceil(span);
+            document.getElementById('rowHeight').value = '0';
+            S.autoScroll = false;
+            S.fixedTimeStart = tMin - 1;
+            S.fixedTimeEnd = tMax + 1;
+        }
+        resize(); drawScheduleChart(); drawKVCacheChart(); updateStats();
+        S.renderPaused = true;
+        document.getElementById('pauseBtn').textContent = '恢复';
+        document.getElementById('pauseBtn').className = 'secondary';
+    }
+});
+
+document.getElementById('timeWindow').addEventListener('change', () => {
+    S.fixedTimeStart = null; S.fixedTimeEnd = null; S.autoScroll = true;
+});
+
+connect();
+renderLoop();
+</script>
+</body>
+</html>
