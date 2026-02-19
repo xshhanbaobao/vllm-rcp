@@ -399,6 +399,15 @@ class EngineArgs:
     decode_context_parallel_size: int = ParallelConfig.decode_context_parallel_size
     dcp_kv_cache_interleave_size: int = ParallelConfig.dcp_kv_cache_interleave_size
     cp_kv_cache_interleave_size: int = ParallelConfig.cp_kv_cache_interleave_size
+    dynamic_dcp: bool = ParallelConfig.dynamic_dcp
+    dynamic_dcp_triggers: str = ParallelConfig.dynamic_dcp_triggers
+    dynamic_dcp_reeval_interval: int = ParallelConfig.dynamic_dcp_reeval_interval
+    dynamic_dcp_max_dcp_size: int = ParallelConfig.dynamic_dcp_max_dcp_size
+    dynamic_dcp_min_dcp_size: int = ParallelConfig.dynamic_dcp_min_dcp_size
+    dynamic_dcp_pressure_high_watermark: float = ParallelConfig.dynamic_dcp_pressure_high_watermark
+    dynamic_dcp_pressure_low_watermark: float = ParallelConfig.dynamic_dcp_pressure_low_watermark
+    dynamic_dcp_threshold_table: str = ParallelConfig.dynamic_dcp_threshold_table
+    dynamic_dcp_idle_score_method: str = ParallelConfig.dynamic_dcp_idle_score_method
     data_parallel_size: int = ParallelConfig.data_parallel_size
     data_parallel_rank: int | None = None
     data_parallel_start_rank: int | None = None
@@ -785,6 +794,42 @@ class EngineArgs:
         parallel_group.add_argument(
             "--cp-kv-cache-interleave-size",
             **parallel_kwargs["cp_kv_cache_interleave_size"],
+        )
+        parallel_group.add_argument(
+            "--dynamic-dcp",
+            **parallel_kwargs["dynamic_dcp"],
+        )
+        parallel_group.add_argument(
+            "--dynamic-dcp-triggers",
+            **parallel_kwargs["dynamic_dcp_triggers"],
+        )
+        parallel_group.add_argument(
+            "--dynamic-dcp-reeval-interval",
+            **parallel_kwargs["dynamic_dcp_reeval_interval"],
+        )
+        parallel_group.add_argument(
+            "--dynamic-dcp-max-dcp-size",
+            **parallel_kwargs["dynamic_dcp_max_dcp_size"],
+        )
+        parallel_group.add_argument(
+            "--dynamic-dcp-min-dcp-size",
+            **parallel_kwargs["dynamic_dcp_min_dcp_size"],
+        )
+        parallel_group.add_argument(
+            "--dynamic-dcp-pressure-high-watermark",
+            **parallel_kwargs["dynamic_dcp_pressure_high_watermark"],
+        )
+        parallel_group.add_argument(
+            "--dynamic-dcp-pressure-low-watermark",
+            **parallel_kwargs["dynamic_dcp_pressure_low_watermark"],
+        )
+        parallel_group.add_argument(
+            "--dynamic-dcp-threshold-table",
+            **parallel_kwargs["dynamic_dcp_threshold_table"],
+        )
+        parallel_group.add_argument(
+            "--dynamic-dcp-idle-score-method",
+            **parallel_kwargs["dynamic_dcp_idle_score_method"],
         )
         parallel_group.add_argument(
             "--prefill-context-parallel-size",
@@ -1423,6 +1468,8 @@ class EngineArgs:
             f"dcp_size={self.decode_context_parallel_size}."
         )
 
+        # Dynamic DCP validation is handled by ParallelConfig.__post_init__
+
         cache_config = CacheConfig(
             block_size=self.block_size,
             gpu_memory_utilization=self.gpu_memory_utilization,
@@ -1641,6 +1688,15 @@ class EngineArgs:
             decode_context_parallel_size=self.decode_context_parallel_size,
             dcp_kv_cache_interleave_size=self.dcp_kv_cache_interleave_size,
             cp_kv_cache_interleave_size=self.cp_kv_cache_interleave_size,
+            dynamic_dcp=self.dynamic_dcp,
+            dynamic_dcp_triggers=self.dynamic_dcp_triggers,
+            dynamic_dcp_reeval_interval=self.dynamic_dcp_reeval_interval,
+            dynamic_dcp_max_dcp_size=self.dynamic_dcp_max_dcp_size,
+            dynamic_dcp_min_dcp_size=self.dynamic_dcp_min_dcp_size,
+            dynamic_dcp_pressure_high_watermark=self.dynamic_dcp_pressure_high_watermark,
+            dynamic_dcp_pressure_low_watermark=self.dynamic_dcp_pressure_low_watermark,
+            dynamic_dcp_threshold_table=self.dynamic_dcp_threshold_table,
+            dynamic_dcp_idle_score_method=self.dynamic_dcp_idle_score_method,
             _api_process_count=self._api_process_count,
             _api_process_rank=self._api_process_rank,
         )

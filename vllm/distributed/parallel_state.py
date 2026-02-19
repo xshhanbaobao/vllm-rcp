@@ -1088,6 +1088,98 @@ def get_dcp_group() -> GroupCoordinator:
 # kept for backward compatibility
 get_context_model_parallel_group = get_dcp_group
 
+
+class DynamicDCPGroupManager:
+    """Manages pre-created NCCL groups for dynamic per-sequence DCP.
+
+    Pre-creates all power-of-2 DCP groups at initialization time.
+    At runtime, sequences select the appropriate group based on their
+    current DCP size.
+    """
+
+    def __init__(self, tp_size: int, dp_size: int, my_rank: int):
+        self.tp_size = tp_size
+        self.dp_size = dp_size
+        self.total_gpus = tp_size * dp_size
+        self.my_rank = my_rank
+        # dcp_groups[dcp_size][start_gpu] = GroupCoordinator
+        self.dcp_groups: dict[int, dict[int, GroupCoordinator]] = {}
+        self._initialized = False
+
+    def initialize(self, backend: str) -> None:
+        """Pre-create all power-of-2 DCP groups."""
+        if self._initialized:
+            return
+        dcp_size = 2  # dcp=1 needs no group
+        while dcp_size <= self.total_gpus:
+            self.dcp_groups[dcp_size] = {}
+            for start in range(0, self.total_gpus, dcp_size):
+                ranks = list(range(start, start + dcp_size))
+                group = init_model_parallel_group(
+                    [ranks],
+                    self.my_rank,
+                    backend,
+                    group_name=f"dynamic_dcp_{dcp_size}_{start}",
+                )
+                self.dcp_groups[dcp_size][start] = group
+            dcp_size *= 2
+        self._initialized = True
+
+    def get_group(self, dcp_size: int,
+                  seq_home_gpu: int) -> GroupCoordinator:
+        """Get the communication group for a given DCP size and home GPU."""
+        if dcp_size <= 1:
+            return get_dcp_group()
+        start = (seq_home_gpu // dcp_size) * dcp_size
+        return self.dcp_groups[dcp_size][start]
+
+    def get_dcp_group_ranks(self, dcp_size: int,
+                            seq_home_gpu: int) -> list[int]:
+        """Get the GPU ranks for a DCP group."""
+        if dcp_size <= 1:
+            return [seq_home_gpu]
+        start = (seq_home_gpu // dcp_size) * dcp_size
+        return list(range(start, start + dcp_size))
+
+    def get_cross_dp_query_group(
+        self, dcp_size: int, seq_home_gpu: int
+    ) -> "GroupCoordinator | None":
+        """Get the group for cross-DP query broadcast.
+
+        When dcp_size > tp_size, the DCP group spans multiple DP
+        replicas. The DCP group itself is used for broadcasting
+        queries from the source TP group to remote TP groups and
+        for reducing partial attention outputs back.
+
+        Returns None if dcp_size <= tp_size (no cross-DP needed).
+        """
+        if dcp_size <= self.tp_size:
+            return None
+        return self.get_group(dcp_size, seq_home_gpu)
+
+    def is_cross_dp(self, dcp_size: int) -> bool:
+        """Check if a DCP size requires cross-DP communication."""
+        return dcp_size > self.tp_size
+
+    def destroy(self) -> None:
+        """Destroy all pre-created groups."""
+        for groups_by_start in self.dcp_groups.values():
+            for group in groups_by_start.values():
+                group.destroy()
+        self.dcp_groups.clear()
+        self._initialized = False
+
+
+_DYNAMIC_DCP_MANAGER: DynamicDCPGroupManager | None = None
+
+
+def get_dynamic_dcp_manager() -> DynamicDCPGroupManager:
+    assert _DYNAMIC_DCP_MANAGER is not None, (
+        "DynamicDCPGroupManager is not initialized"
+    )
+    return _DYNAMIC_DCP_MANAGER
+
+
 _PP: GroupCoordinator | None = None
 
 
@@ -1421,6 +1513,21 @@ def initialize_model_parallel(
         _EP.rank_in_group,
     )
 
+    # Initialize DynamicDCPGroupManager if dynamic DCP is enabled
+    global _DYNAMIC_DCP_MANAGER
+    if config is not None and config.parallel_config.dynamic_dcp:
+        _DYNAMIC_DCP_MANAGER = DynamicDCPGroupManager(
+            tp_size=tensor_model_parallel_size,
+            dp_size=data_parallel_size,
+            my_rank=rank,
+        )
+        _DYNAMIC_DCP_MANAGER.initialize(backend)
+        logger.info_once(
+            "Dynamic DCP group manager initialized with tp=%d, dp=%d",
+            tensor_model_parallel_size,
+            data_parallel_size,
+        )
+
 
 def ensure_model_parallel_initialized(
     tensor_model_parallel_size: int,
@@ -1573,6 +1680,11 @@ def destroy_model_parallel():
     if _EP:
         _EP.destroy()
     _EP = None
+
+    global _DYNAMIC_DCP_MANAGER
+    if _DYNAMIC_DCP_MANAGER:
+        _DYNAMIC_DCP_MANAGER.destroy()
+    _DYNAMIC_DCP_MANAGER = None
 
 
 def destroy_distributed_environment():

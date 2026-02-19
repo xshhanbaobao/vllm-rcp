@@ -284,6 +284,11 @@ class GPUModelRunner(
         self.speculative_config = vllm_config.speculative_config
         self.observability_config = vllm_config.observability_config
 
+        # Dynamic DCP state (initialized here to avoid hasattr checks)
+        self._last_scheduler_output: "SchedulerOutput | None" = None
+        self._cross_dp_borrowed_seqs: "dict[int, list[str]] | None" = None
+        self._dcp_redistributor = None
+
         from vllm.model_executor.models.utils import set_cpu_offload_max_bytes
 
         set_cpu_offload_max_bytes(int(self.cache_config.cpu_offload_gb * 1024**3))
@@ -769,6 +774,12 @@ class GPUModelRunner(
         # distinct requests - clearing the cached states for the first request
         # and handling the second as a new request.
         for req_id in scheduler_output.finished_req_ids:
+            # Dynamic DCP: clear DCP info before removing request
+            if self.parallel_config.dynamic_dcp:
+                req_index = self.input_batch.req_id_to_index.get(req_id)
+                if req_index is not None:
+                    self.input_batch.block_table[0].clear_req_dcp_info(
+                        req_index)
             self.input_batch.remove_request(req_id)
 
         # Free the cached encoder outputs.
@@ -1733,6 +1744,51 @@ class GPUModelRunner(
             spec_decode_common_attn_metadata = (
                 spec_decode_common_attn_metadata.unpadded(num_tokens, num_reqs)
             )
+
+        # Dynamic DCP: populate dynamic_dcp_groups in attention metadata
+        if (self.parallel_config.dynamic_dcp
+                and self._last_scheduler_output is not None
+                and self._last_scheduler_output.per_seq_dcp_size):
+            dcp_groups: dict[int, list[int]] = {}
+            per_seq_home_gpu: dict[int, int] = {}
+            for req_id, dcp_size in (
+                    self._last_scheduler_output.per_seq_dcp_size.items()):
+                req_idx = self.input_batch.req_id_to_index.get(req_id)
+                if req_idx is not None:
+                    dcp_groups.setdefault(dcp_size, []).append(req_idx)
+                    # Get home_gpu from DCP group (first rank)
+                    dcp_group = (
+                        self._last_scheduler_output.per_seq_dcp_group
+                        .get(req_id))
+                    if dcp_group:
+                        per_seq_home_gpu[req_idx] = dcp_group[0]
+            if dcp_groups:
+                def _set_dcp_metadata(metadata):
+                    if hasattr(metadata, 'dynamic_dcp_groups'):
+                        metadata.dynamic_dcp_groups = dcp_groups
+                    if hasattr(metadata, 'per_seq_home_gpu'):
+                        metadata.per_seq_home_gpu = per_seq_home_gpu
+
+                if isinstance(attn_metadata, list):
+                    for ub_metadata in attn_metadata:
+                        if isinstance(ub_metadata, dict):
+                            for _metadata in ub_metadata.values():
+                                _set_dcp_metadata(_metadata)
+                        else:
+                            _set_dcp_metadata(ub_metadata)
+                elif isinstance(attn_metadata, dict):
+                    for _metadata in attn_metadata.values():
+                        _set_dcp_metadata(_metadata)
+                else:
+                    _set_dcp_metadata(attn_metadata)
+
+            # Cross-DP: store borrowed seq info for attention layer
+            if self._last_scheduler_output.cross_dp_borrowed_seqs:
+                self._cross_dp_borrowed_seqs = (
+                    self._last_scheduler_output.cross_dp_borrowed_seqs
+                )
+            else:
+                self._cross_dp_borrowed_seqs = None
 
         return attn_metadata, spec_decode_common_attn_metadata
 
@@ -2925,6 +2981,17 @@ class GPUModelRunner(
             with self.synchronize_input_prep():
                 # Update persistent batch states.
                 self._update_states(scheduler_output)
+
+                # Dynamic DCP: store scheduler output for attention metadata
+                if self.parallel_config.dynamic_dcp:
+                    self._last_scheduler_output = scheduler_output
+
+                # Dynamic DCP: execute KV cache redistribution if needed
+                if (
+                    self.parallel_config.dynamic_dcp
+                    and scheduler_output.dcp_upgrades
+                ):
+                    self._execute_dcp_redistributions(scheduler_output)
 
                 if has_ec_transfer() and get_ec_transfer().is_producer:
                     with self.maybe_get_ec_connector_output(
@@ -5456,3 +5523,62 @@ class GPUModelRunner(
         self.transfer_event.record()
         self.transfer_event.synchronize()
         return pinned.tolist()
+
+    # === Dynamic DCP methods ===
+
+    def _execute_dcp_redistributions(
+        self, scheduler_output: "SchedulerOutput"
+    ) -> None:
+        """Execute KV cache redistributions for DCP upgrades.
+
+        Called before attention computation when there are pending
+        DCP upgrade actions in the scheduler output.
+        """
+        if not scheduler_output.dcp_upgrades:
+            return
+
+        from vllm.v1.core.dcp_redistributor import KVCacheRedistributor
+        from vllm.v1.worker.block_table import BlockMoveOp
+
+        # Lazily initialize redistributor
+        if self._dcp_redistributor is None:
+            self._dcp_redistributor = KVCacheRedistributor(self.device)
+
+        all_moves: list[BlockMoveOp] = []
+        for upgrade in scheduler_output.dcp_upgrades:
+            # Find the row index for this request
+            req_index = self.input_batch.req_id_to_index.get(
+                upgrade.seq_id
+            )
+            if req_index is None:
+                continue
+
+            # Get old DCP info from block table
+            block_table = self.input_batch.block_table[0]
+            old_dcp_size = block_table.get_req_dcp_size(req_index)
+            old_group = block_table.per_req_dcp_group.get(
+                req_index, [self.device.index or 0]
+            )
+
+            # Compute block moves
+            moves = block_table.compute_block_moves(
+                row_idx=req_index,
+                old_dcp_size=old_dcp_size,
+                new_dcp_size=upgrade.new_dcp_size,
+                old_dcp_group=old_group,
+                new_dcp_group=upgrade.new_dcp_group,
+            )
+            all_moves.extend(moves)
+
+        if all_moves:
+            # Execute all moves using the redistributor
+            if not hasattr(self, 'kv_caches') or not self.kv_caches:
+                logger.warning(
+                    "DCP redistribution requested but kv_caches not "
+                    "available. Skipping %d block moves.", len(all_moves))
+                return
+            self._dcp_redistributor.execute_moves(
+                all_moves,
+                self.kv_caches,
+                block_size=self.cache_config.block_size,
+            )

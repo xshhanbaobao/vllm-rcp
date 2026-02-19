@@ -206,6 +206,12 @@ class FlashAttentionMetadata:
     max_dcp_context_kv_len: int | None = None
     dcp_context_kv_lens: torch.Tensor | None = None
 
+    # For dynamic per-sequence DCP
+    # Maps DCP size -> list of request indices in this sub-batch
+    dynamic_dcp_groups: dict[int, list[int]] | None = None
+    # Maps request index -> home GPU rank for cross-DP DCP
+    per_seq_home_gpu: dict[int, int] | None = None
+
     # Optional aot scheduling
     scheduler_metadata: torch.Tensor | None = None
     prefix_scheduler_metadata: torch.Tensor | None = None
@@ -285,6 +291,8 @@ class FlashAttentionMetadataBuilder(AttentionMetadataBuilder[FlashAttentionMetad
             # DCP might not be initialized in testing
             self.dcp_world_size = 1
             self.dcp_rank = 0
+
+        self.tp_size = self.parallel_config.tensor_parallel_size
 
         self.cp_kv_cache_interleave_size = (
             self.parallel_config.cp_kv_cache_interleave_size
@@ -558,6 +566,14 @@ class FlashAttentionImpl(AttentionImpl):
 
         self.supports_quant_query_input = True
 
+        # For dynamic per-sequence DCP: need tp_size to classify
+        # sequences into local / intra-DP / cross-DP buckets.
+        try:
+            vllm_config = get_current_vllm_config()
+            self.tp_size = vllm_config.parallel_config.tensor_parallel_size
+        except RuntimeError:
+            self.tp_size = 1
+
     def forward(
         self,
         layer: torch.nn.Module,
@@ -668,6 +684,21 @@ class FlashAttentionImpl(AttentionImpl):
             scheduler_metadata = attn_metadata.scheduler_metadata
 
             descale_shape = (cu_seqlens_q.shape[0] - 1, self.num_kv_heads)
+
+            # Dynamic DCP: mixed DCP levels in the same batch
+            if (attn_metadata.dynamic_dcp_groups is not None
+                    and len(attn_metadata.dynamic_dcp_groups) > 1):
+                self._forward_dynamic_dcp(
+                    query[:num_actual_tokens],
+                    key[:num_actual_tokens],
+                    value[:num_actual_tokens],
+                    key_cache,
+                    value_cache,
+                    output[:num_actual_tokens],
+                    attn_metadata,
+                    layer,
+                )
+                return output
 
             if self.dcp_world_size > 1:
                 self._forward_with_dcp(
@@ -817,6 +848,365 @@ class FlashAttentionImpl(AttentionImpl):
             query_attn_out,
             query_lse,
         )
+
+    @staticmethod
+    def _get_descales(
+        layer: torch.nn.Module,
+        descale_shape: tuple[int, int],
+    ) -> tuple[torch.Tensor | None, torch.Tensor | None, torch.Tensor | None]:
+        """Safely get descale tensors, returning None for non-quantized."""
+        q_descale = getattr(layer, '_q_scale', None)
+        k_descale = getattr(layer, '_k_scale', None)
+        v_descale = getattr(layer, '_v_scale', None)
+        if q_descale is not None:
+            q_descale = q_descale.expand(descale_shape)
+        if k_descale is not None:
+            k_descale = k_descale.expand(descale_shape)
+        if v_descale is not None:
+            v_descale = v_descale.expand(descale_shape)
+        return q_descale, k_descale, v_descale
+
+    def _forward_dynamic_dcp(
+        self,
+        query: torch.Tensor,
+        key: torch.Tensor,
+        value: torch.Tensor,
+        key_cache: torch.Tensor,
+        value_cache: torch.Tensor,
+        output: torch.Tensor,
+        attn_metadata: FlashAttentionMetadata,
+        layer: torch.nn.Module,
+    ) -> None:
+        """Forward pass for dynamic per-sequence DCP.
+
+        Splits the batch by DCP level:
+        - dcp=1 sequences: local attention (no cross-GPU communication)
+        - dcp>1 sequences: routed to _forward_with_dcp with the static
+          DCP path (all dcp>1 seqs share the same global DCP group for now)
+
+        This is a Phase 1 implementation that handles the common case where
+        some sequences have been upgraded to the global DCP size while others
+        remain at dcp=1. Full per-sequence DCP group routing is Phase 3.
+        """
+        assert attn_metadata.dynamic_dcp_groups is not None
+        cu_seqlens_q = attn_metadata.query_start_loc
+        num_reqs = cu_seqlens_q.shape[0] - 1
+
+        # Separate request indices by DCP level
+        local_indices = []    # dcp=1
+        dcp_indices = []      # 1 < dcp <= tp_size (intra-DP)
+        cross_dp_indices = [] # dcp > tp_size (cross-DP)
+        for dcp_size, req_indices in attn_metadata.dynamic_dcp_groups.items():
+            if dcp_size <= 1:
+                local_indices.extend(req_indices)
+            elif dcp_size > self.tp_size:
+                cross_dp_indices.extend(req_indices)
+            else:
+                dcp_indices.extend(req_indices)
+
+        # If all sequences have the same DCP level, use the fast path
+        if not local_indices and not cross_dp_indices:
+            # All sequences are intra-DP DCP>1, use the standard DCP path
+            descale_shape = (num_reqs, self.num_kv_heads)
+            q_ds, k_ds, v_ds = self._get_descales(layer, descale_shape)
+            self._forward_with_dcp(
+                query, key, value, key_cache, value_cache, output,
+                attn_metadata,
+                q_descale=q_ds,
+                k_descale=k_ds,
+                v_descale=v_ds,
+            )
+            return
+        if not dcp_indices and not cross_dp_indices:
+            # All sequences are local (dcp=1), use standard local attention
+            descale_shape = (num_reqs, self.num_kv_heads)
+            q_ds, k_ds, v_ds = self._get_descales(layer, descale_shape)
+            flash_attn_varlen_func(
+                q=query, k=key_cache, v=value_cache,
+                out=output,
+                cu_seqlens_q=cu_seqlens_q,
+                max_seqlen_q=attn_metadata.max_query_len,
+                seqused_k=attn_metadata.seq_lens,
+                max_seqlen_k=attn_metadata.max_seq_len,
+                softmax_scale=self.scale,
+                causal=attn_metadata.causal,
+                alibi_slopes=self.alibi_slopes,
+                window_size=self.sliding_window,
+                block_table=attn_metadata.block_table,
+                softcap=self.logits_soft_cap,
+                fa_version=self.vllm_flash_attn_version,
+                q_descale=q_ds,
+                k_descale=k_ds,
+                v_descale=v_ds,
+                num_splits=attn_metadata.max_num_splits,
+                s_aux=self.sinks,
+            )
+            return
+
+        # Mixed case: process each DCP level separately
+        # Local sequences (dcp=1)
+        if local_indices:
+            local_indices_t = torch.tensor(
+                sorted(local_indices), dtype=torch.int32,
+                device=query.device)
+            self._run_sub_batch_attention(
+                local_indices_t, query, key, value, key_cache, value_cache,
+                output, attn_metadata, layer, use_dcp=False,
+            )
+        # Intra-DP DCP sequences (1 < dcp <= tp_size)
+        if dcp_indices:
+            dcp_indices_t = torch.tensor(
+                sorted(dcp_indices), dtype=torch.int32,
+                device=query.device)
+            self._run_sub_batch_attention(
+                dcp_indices_t, query, key, value, key_cache, value_cache,
+                output, attn_metadata, layer, use_dcp=True,
+            )
+        # Cross-DP DCP sequences (dcp > tp_size)
+        if cross_dp_indices:
+            cross_dp_indices_t = torch.tensor(
+                sorted(cross_dp_indices), dtype=torch.int32,
+                device=query.device)
+            self._cross_dp_dcp_attention(
+                cross_dp_indices_t, query, key, value, key_cache,
+                value_cache, output, attn_metadata, layer,
+            )
+
+    def _run_sub_batch_attention(
+        self,
+        req_indices: torch.Tensor,
+        query: torch.Tensor,
+        key: torch.Tensor,
+        value: torch.Tensor,
+        key_cache: torch.Tensor,
+        value_cache: torch.Tensor,
+        output: torch.Tensor,
+        attn_metadata: FlashAttentionMetadata,
+        layer: torch.nn.Module,
+        use_dcp: bool,
+    ) -> None:
+        """Run attention on a sub-batch of requests.
+
+        Extracts the relevant tokens for the given request indices and
+        runs either local or DCP attention.
+        """
+        if req_indices.numel() == 0:
+            return
+
+        cu_seqlens_q = attn_metadata.query_start_loc
+        seq_lens = attn_metadata.seq_lens
+
+        # Gather token ranges for selected requests
+        sub_seq_lens = seq_lens[req_indices]
+        sub_query_starts = cu_seqlens_q[req_indices]
+        sub_query_ends = cu_seqlens_q[req_indices + 1]
+        sub_query_lens = sub_query_ends - sub_query_starts
+
+        # Build token indices for gathering (vectorized)
+        # Create ranges for each request and concatenate
+        offsets = torch.arange(
+            sub_query_lens.max().item(), device=query.device)
+        # Broadcast: [num_reqs, max_len] = starts[:, None] + offsets[None, :]
+        expanded = sub_query_starts.unsqueeze(1) + offsets.unsqueeze(0)
+        # Mask out padding beyond each request's actual length
+        mask = offsets.unsqueeze(0) < sub_query_lens.unsqueeze(1)
+        token_indices = expanded[mask]
+
+        sub_query = query[token_indices]
+        sub_output = torch.empty_like(sub_query)
+
+        # Build cu_seqlens for sub-batch
+        sub_cu_seqlens = torch.zeros(
+            req_indices.numel() + 1, dtype=torch.int32,
+            device=query.device)
+        torch.cumsum(sub_query_lens, dim=0, out=sub_cu_seqlens[1:])
+
+        sub_block_table = attn_metadata.block_table[req_indices]
+        max_sub_query_len = sub_query_lens.max().item()
+        max_sub_seq_len = sub_seq_lens.max().item()
+
+        descale_shape = (req_indices.numel(), self.num_kv_heads)
+        q_ds, k_ds, v_ds = self._get_descales(layer, descale_shape)
+
+        if use_dcp and self.dcp_world_size > 1:
+            # Build DCP-specific metadata for this sub-batch
+            sub_dcp_context_kv_lens = None
+            sub_max_dcp_context_kv_len = 0
+            if attn_metadata.dcp_context_kv_lens is not None:
+                sub_dcp_context_kv_lens = (
+                    attn_metadata.dcp_context_kv_lens[req_indices])
+                sub_max_dcp_context_kv_len = (
+                    sub_dcp_context_kv_lens.max().item())
+
+            sub_metadata = FlashAttentionMetadata(
+                num_actual_tokens=token_indices.numel(),
+                max_query_len=max_sub_query_len,
+                query_start_loc=sub_cu_seqlens,
+                max_seq_len=max_sub_seq_len,
+                seq_lens=sub_seq_lens,
+                block_table=sub_block_table,
+                slot_mapping=attn_metadata.slot_mapping[token_indices],
+                use_cascade=False,
+                common_prefix_len=0,
+                cu_prefix_query_lens=None,
+                prefix_kv_lens=None,
+                suffix_kv_lens=None,
+                max_dcp_context_kv_len=sub_max_dcp_context_kv_len,
+                dcp_context_kv_lens=sub_dcp_context_kv_lens,
+                scheduler_metadata=None,
+                causal=attn_metadata.causal,
+            )
+            sub_key = key[token_indices] if key is not None else None
+            sub_value = value[token_indices] if value is not None else None
+            self._forward_with_dcp(
+                sub_query, sub_key, sub_value,
+                key_cache, value_cache, sub_output, sub_metadata,
+                q_descale=q_ds,
+                k_descale=k_ds,
+                v_descale=v_ds,
+            )
+        else:
+            # Local attention for dcp=1 sequences
+            flash_attn_varlen_func(
+                q=sub_query, k=key_cache, v=value_cache,
+                out=sub_output,
+                cu_seqlens_q=sub_cu_seqlens,
+                max_seqlen_q=max_sub_query_len,
+                seqused_k=sub_seq_lens,
+                max_seqlen_k=max_sub_seq_len,
+                softmax_scale=self.scale,
+                causal=attn_metadata.causal,
+                alibi_slopes=self.alibi_slopes,
+                window_size=self.sliding_window,
+                block_table=sub_block_table,
+                softcap=self.logits_soft_cap,
+                fa_version=self.vllm_flash_attn_version,
+                q_descale=q_ds,
+                k_descale=k_ds,
+                v_descale=v_ds,
+                num_splits=attn_metadata.max_num_splits,
+                s_aux=self.sinks,
+            )
+
+        # Scatter results back to the output tensor
+        output[token_indices] = sub_output
+
+    def _cross_dp_dcp_attention(
+        self,
+        req_indices: torch.Tensor,
+        query: torch.Tensor,
+        key: torch.Tensor,
+        value: torch.Tensor,
+        key_cache: torch.Tensor,
+        value_cache: torch.Tensor,
+        output: torch.Tensor,
+        attn_metadata: FlashAttentionMetadata,
+        layer: torch.nn.Module,
+    ) -> None:
+        """Cross-DP attention for sequences with dcp_size > tp_size.
+
+        Workflow:
+        1. Source TP group broadcasts query to all ranks in the DCP group
+        2. Each rank computes partial attention on its local KV cache shard
+        3. Remote ranks send partial output + LSE back to source
+        4. Source merges all partial outputs using LSE-based weighting
+        """
+        from vllm.distributed.parallel_state import get_dynamic_dcp_manager
+
+        if req_indices.numel() == 0:
+            return
+
+        manager = get_dynamic_dcp_manager()
+        cu_seqlens_q = attn_metadata.query_start_loc
+
+        # Gather token ranges for selected requests
+        sub_query_starts = cu_seqlens_q[req_indices]
+        sub_query_ends = cu_seqlens_q[req_indices + 1]
+        sub_query_lens = sub_query_ends - sub_query_starts
+        sub_seq_lens = attn_metadata.seq_lens[req_indices]
+
+        # Build token indices (vectorized, avoid GPU-CPU sync per request)
+        max_qlen = sub_query_lens.max().item()
+        offsets = torch.arange(max_qlen, device=query.device)
+        expanded = sub_query_starts.unsqueeze(1) + offsets.unsqueeze(0)
+        mask = offsets.unsqueeze(0) < sub_query_lens.unsqueeze(1)
+        token_indices = expanded[mask]
+
+        sub_query = query[token_indices]
+        num_tokens = sub_query.shape[0]
+
+        # Build cu_seqlens for sub-batch
+        sub_cu_seqlens = torch.zeros(
+            req_indices.numel() + 1, dtype=torch.int32,
+            device=query.device)
+        torch.cumsum(sub_query_lens, dim=0, out=sub_cu_seqlens[1:])
+
+        sub_block_table = attn_metadata.block_table[req_indices]
+        max_sub_query_len = sub_query_lens.max().item()
+        max_sub_seq_len = sub_seq_lens.max().item()
+
+        # Get the cross-DP group (all cross-DP seqs share the same
+        # DCP size in this sub-batch, use the first one's info)
+        first_req_idx = req_indices[0].item()
+        dcp_size = 1
+        home_gpu = 0
+        if attn_metadata.dynamic_dcp_groups is not None:
+            for ds, indices in attn_metadata.dynamic_dcp_groups.items():
+                if first_req_idx in indices:
+                    dcp_size = ds
+                    break
+        # Get home_gpu from per_seq_home_gpu metadata
+        if (attn_metadata.per_seq_home_gpu is not None
+                and first_req_idx in attn_metadata.per_seq_home_gpu):
+            home_gpu = attn_metadata.per_seq_home_gpu[first_req_idx]
+
+        cross_dp_group = manager.get_cross_dp_query_group(
+            dcp_size, home_gpu)
+        if cross_dp_group is None:
+            # Fallback: shouldn't happen, but use standard DCP path
+            self._run_sub_batch_attention(
+                req_indices, query, key, value, key_cache, value_cache,
+                output, attn_metadata, layer, use_dcp=True,
+            )
+            return
+
+        # Step 1: Broadcast query from source rank to all DCP ranks
+        home_rank_in_group = cross_dp_group.ranks.index(home_gpu)
+        cross_dp_group.broadcast(sub_query, src=home_rank_in_group)
+
+        # Step 2: Each rank computes partial attention on local KV shard
+        descale_shape = (req_indices.numel(), self.num_kv_heads)
+        q_ds, k_ds, v_ds = self._get_descales(layer, descale_shape)
+        partial_output = torch.empty_like(sub_query)
+
+        # Compute local partial attention with LSE
+        partial_output, partial_lse = flash_attn_varlen_func(
+            q=sub_query, k=key_cache, v=value_cache,
+            cu_seqlens_q=sub_cu_seqlens,
+            max_seqlen_q=max_sub_query_len,
+            seqused_k=sub_seq_lens,
+            max_seqlen_k=max_sub_seq_len,
+            softmax_scale=self.scale,
+            causal=attn_metadata.causal,
+            alibi_slopes=self.alibi_slopes,
+            window_size=self.sliding_window,
+            block_table=sub_block_table,
+            softcap=self.logits_soft_cap,
+            fa_version=self.vllm_flash_attn_version,
+            q_descale=q_ds,
+            k_descale=k_ds,
+            v_descale=v_ds,
+            return_softmax_lse=True,
+        )
+
+        # Step 3-4: All-gather outputs + LSE, then reduce-scatter
+        # using the existing DCP merge utility
+        merged_output = cp_lse_ag_out_rs(
+            partial_output, partial_lse, cross_dp_group,
+        )
+
+        # Scatter merged results back to the output tensor
+        output[token_indices] = merged_output
 
     def _forward_encoder_attention(
         self,

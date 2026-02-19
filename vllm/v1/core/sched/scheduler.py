@@ -203,6 +203,38 @@ class Scheduler(SchedulerInterface):
         self.use_pp = self.parallel_config.pipeline_parallel_size > 1
         self.use_v2_model_runner = envs.VLLM_USE_V2_MODEL_RUNNER
 
+        # Dynamic DCP initialization
+        self._dynamic_dcp_enabled = self.parallel_config.dynamic_dcp
+        self._dcp_decision_maker = None
+        self._per_seq_dcp_info: dict[str, "SeqDCPInfo"] = {}
+        self._dcp_step_count = 0
+        self._sequences_just_finished: list[str] = []
+        if self._dynamic_dcp_enabled:
+            from vllm.v1.core.dcp_decision_maker import (
+                HybridDCPDecisionMaker,
+                SeqDCPInfo,
+            )
+            tp_size = self.parallel_config.tensor_parallel_size
+            dp_size = self.parallel_config.data_parallel_size
+            self._dcp_decision_maker = HybridDCPDecisionMaker(
+                triggers=self.parallel_config.dynamic_dcp_triggers,
+                threshold_table=self.parallel_config.dynamic_dcp_threshold_table,
+                max_dcp_size=self.parallel_config.dynamic_dcp_max_dcp_size,
+                min_dcp_size=self.parallel_config.dynamic_dcp_min_dcp_size,
+                total_gpus=tp_size * dp_size,
+                pressure_high_watermark=self.parallel_config.dynamic_dcp_pressure_high_watermark,
+                pressure_low_watermark=self.parallel_config.dynamic_dcp_pressure_low_watermark,
+                idle_score_method=self.parallel_config.dynamic_dcp_idle_score_method,
+            )
+            self._dcp_reeval_interval = (
+                self.parallel_config.dynamic_dcp_reeval_interval
+            )
+            # Initialize per-GPU KV tracking in KV cache manager
+            total_gpus = tp_size * dp_size
+            blocks_per_gpu = self.kv_cache_config.num_blocks
+            self.kv_cache_manager.init_per_gpu_tracking(
+                total_gpus, blocks_per_gpu)
+
     def schedule(self) -> SchedulerOutput:
         # NOTE(woosuk) on the scheduling algorithm:
         # There's no "decoding phase" nor "prefill phase" in the scheduler.
@@ -744,6 +776,11 @@ class Scheduler(SchedulerInterface):
 
         with record_function_or_nullcontext("schedule: update_after_schedule"):
             self._update_after_schedule(scheduler_output)
+
+        # Dynamic DCP: evaluate upgrades
+        if self._dynamic_dcp_enabled:
+            self._evaluate_dcp_upgrades(scheduler_output)
+
         return scheduler_output
 
     def _preempt_request(
@@ -1173,6 +1210,26 @@ class Scheduler(SchedulerInterface):
         # Remove the stopped requests from the running and waiting queues.
         if stopped_running_reqs:
             self.running = remove_all(self.running, stopped_running_reqs)
+            # Dynamic DCP: track finished sequences for re-evaluation
+            if self._dynamic_dcp_enabled:
+                for req in stopped_running_reqs:
+                    rid = req.request_id
+                    self._sequences_just_finished.append(rid)
+                    # Record completion in prompt group tracker
+                    from vllm.v1.core.dcp_decision_maker import (
+                        HybridDCPDecisionMaker,
+                    )
+                    if (self._dcp_decision_maker is not None
+                            and isinstance(self._dcp_decision_maker,
+                                           HybridDCPDecisionMaker)):
+                        tracker = self._dcp_decision_maker.prompt_group_tracker
+                        tracker.record_completion(
+                            getattr(req, 'prompt_group_id', None),
+                            req.num_computed_tokens,
+                        )
+                    self._per_seq_dcp_info.pop(rid, None)
+                    # Clear DCP info from kv_cache_manager
+                    self.kv_cache_manager.clear_request_dcp_info(rid)
         if stopped_preempted_reqs:
             # This is a rare case and unlikely to impact performance.
             self.waiting.remove_requests(stopped_preempted_reqs)
@@ -1372,6 +1429,164 @@ class Scheduler(SchedulerInterface):
         assert request.is_finished()
         self.kv_cache_manager.free(request)
         del self.requests[request.request_id]
+
+    # === Dynamic DCP methods ===
+
+    def _evaluate_dcp_upgrades(
+        self, scheduler_output: "SchedulerOutput"
+    ) -> None:
+        """Evaluate and attach DCP upgrade decisions to the scheduler output."""
+        from vllm.v1.core.dcp_decision_maker import (
+            DCPState,
+            SeqDCPInfo,
+            SeqInfo,
+        )
+        from vllm.v1.core.sched.output import DCPUpgradeAction
+
+        self._dcp_step_count += 1
+
+        # Check if re-evaluation is needed
+        should_reeval = (
+            len(self._sequences_just_finished) > 0
+            or (
+                self._dcp_reeval_interval > 0
+                and self._dcp_step_count % self._dcp_reeval_interval == 0
+            )
+        )
+        if not should_reeval or self._dcp_decision_maker is None:
+            # Still attach current per-seq DCP sizes and groups
+            scheduler_output.per_seq_dcp_size = {
+                rid: info.dcp_size
+                for rid, info in self._per_seq_dcp_info.items()
+            }
+            scheduler_output.per_seq_dcp_group = {
+                rid: list(info.dcp_group)
+                for rid, info in self._per_seq_dcp_info.items()
+            }
+            self._compute_cross_dp_assignments(scheduler_output)
+            self._sequences_just_finished.clear()
+            return
+
+        # Ensure new requests have DCP info
+        tp_size = self.parallel_config.tensor_parallel_size
+        dp_rank = self.parallel_config.data_parallel_rank or 0
+        for req in self.running:
+            rid = req.request_id
+            if rid not in self._per_seq_dcp_info:
+                home_gpu = dp_rank * tp_size
+                self._per_seq_dcp_info[rid] = SeqDCPInfo(
+                    dcp_size=1,
+                    dcp_group=[home_gpu],
+                    home_gpu=home_gpu,
+                )
+                # Sync with kv_cache_manager
+                self.kv_cache_manager.set_request_dcp_info(
+                    rid, 1, [home_gpu], home_gpu)
+
+        # Build state for decision maker
+        sequences = []
+        for req in self.running:
+            rid = req.request_id
+            info = self._per_seq_dcp_info.get(rid)
+            if info is None:
+                continue
+            sequences.append(SeqInfo(
+                seq_id=rid,
+                current_len=req.num_computed_tokens,
+                current_dcp=info.dcp_size,
+                home_gpu=info.home_gpu,
+            ))
+
+        state = DCPState(
+            sequences=sequences,
+            gpu_kv_usage=self.kv_cache_manager.get_per_gpu_usage(),
+            total_gpus=tp_size * self.parallel_config.data_parallel_size,
+            tp_size=tp_size,
+            dp_size=self.parallel_config.data_parallel_size,
+        )
+
+        decisions = self._dcp_decision_maker.decide(state)
+
+        # Convert decisions to upgrade actions
+        dcp_upgrades = []
+        for decision in decisions:
+            rid = decision.seq_id
+            old_info = self._per_seq_dcp_info.get(rid)
+            if old_info is None:
+                continue
+            home_gpu = old_info.home_gpu
+            # Compute new DCP group ranks
+            start = (home_gpu // decision.new_dcp_size) * decision.new_dcp_size
+            new_group = list(range(start, start + decision.new_dcp_size))
+
+            dcp_upgrades.append(DCPUpgradeAction(
+                seq_id=rid,
+                old_dcp_size=old_info.dcp_size,
+                new_dcp_size=decision.new_dcp_size,
+                new_dcp_group=new_group,
+            ))
+
+            # Update internal state
+            self._per_seq_dcp_info[rid] = SeqDCPInfo(
+                dcp_size=decision.new_dcp_size,
+                dcp_group=new_group,
+                home_gpu=home_gpu,
+            )
+            # Sync with kv_cache_manager
+            self.kv_cache_manager.set_request_dcp_info(
+                rid, decision.new_dcp_size, new_group, home_gpu)
+            # Update per-GPU usage tracking for the redistribution
+            req = next(
+                (r for r in self.running if r.request_id == rid), None)
+            if req is not None:
+                num_blocks = (req.num_computed_tokens + self.block_size - 1
+                              ) // self.block_size if self.block_size > 0 else 0
+                self.kv_cache_manager.redistribute_usage(
+                    home_gpu, old_info.dcp_size,
+                    decision.new_dcp_size, num_blocks)
+
+        # Attach to scheduler output
+        scheduler_output.per_seq_dcp_size = {
+            rid: info.dcp_size
+            for rid, info in self._per_seq_dcp_info.items()
+        }
+        scheduler_output.per_seq_dcp_group = {
+            rid: list(info.dcp_group)
+            for rid, info in self._per_seq_dcp_info.items()
+        }
+        scheduler_output.dcp_upgrades = dcp_upgrades if dcp_upgrades else None
+
+        # Compute cross-DP assignments
+        self._compute_cross_dp_assignments(scheduler_output)
+        self._sequences_just_finished.clear()
+
+    def _compute_cross_dp_assignments(
+        self, scheduler_output: "SchedulerOutput"
+    ) -> None:
+        """Compute which sequences need cross-DP attention.
+
+        When dcp_size > tp_size, the DCP group spans multiple DP
+        replicas. We identify these sequences and record which
+        remote GPU ranks need to participate in their attention.
+        """
+        tp_size = self.parallel_config.tensor_parallel_size
+        cross_dp_borrowed: dict[int, list[str]] = {}
+
+        for rid, info in self._per_seq_dcp_info.items():
+            if info.dcp_size <= tp_size:
+                continue
+            # This sequence's DCP group spans DP boundaries
+            home_gpu = info.dcp_group[0] if info.dcp_group else 0
+            home_dp_start = (home_gpu // tp_size) * tp_size
+            for gpu_rank in info.dcp_group:
+                # Remote GPUs are those outside the home TP group
+                if gpu_rank < home_dp_start or gpu_rank >= (
+                        home_dp_start + tp_size):
+                    cross_dp_borrowed.setdefault(gpu_rank, []).append(rid)
+
+        scheduler_output.cross_dp_borrowed_seqs = (
+            cross_dp_borrowed if cross_dp_borrowed else None
+        )
 
     def get_num_unfinished_requests(self) -> int:
         return len(self.waiting) + len(self.running)

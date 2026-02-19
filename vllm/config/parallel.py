@@ -255,6 +255,40 @@ class ParallelConfig:
     Block_size should be divisible by cp_kv_cache_interleave_size.
     """
 
+    dynamic_dcp: bool = False
+    """Enable per-sequence dynamic DCP. Each sequence independently decides
+    its DCP size based on length and resource availability. When enabled,
+    decode_context_parallel_size must be 1 (static DCP disabled)."""
+
+    dynamic_dcp_triggers: str = "idle,pressure,threshold"
+    """Comma-separated list of DCP trigger strategies to enable.
+    Available: idle (GPU idle driven), pressure (KV memory pressure driven),
+    threshold (sequence length threshold driven)."""
+
+    dynamic_dcp_reeval_interval: int = 32
+    """Re-evaluation interval (in decode steps) for DCP decisions.
+    0 means only event-triggered (sequence completion)."""
+
+    dynamic_dcp_max_dcp_size: int = 0
+    """Maximum allowed DCP size per sequence. 0 means auto (= total_gpus)."""
+
+    dynamic_dcp_min_dcp_size: int = 1
+    """Minimum DCP size per sequence."""
+
+    dynamic_dcp_pressure_high_watermark: float = 0.85
+    """KV cache usage ratio threshold to trigger pressure-driven DCP upgrade."""
+
+    dynamic_dcp_pressure_low_watermark: float = 0.70
+    """Target KV cache usage ratio after pressure-driven DCP upgrade."""
+
+    dynamic_dcp_threshold_table: str = "1024:2,2048:4,4096:8"
+    """Sequence length to DCP size mapping table. Format: 'len1:dcp1,len2:dcp2'.
+    When a sequence exceeds len_i tokens, its DCP size upgrades to dcp_i."""
+
+    dynamic_dcp_idle_score_method: str = "grpo"
+    """Scoring method for idle-driven DCP: grpo (prompt group estimation),
+    current_len, or remaining_upper."""
+
     _api_process_count: int = Field(default=1, gt=0)
     """
     The number of API processes initialized.
@@ -610,6 +644,60 @@ class ParallelConfig:
                 "nnodes > 1 can only be set when distributed executor "
                 "backend is mp, uni or external_launcher."
             )
+
+        # Dynamic DCP validation
+        if self.dynamic_dcp:
+            if self.decode_context_parallel_size != 1:
+                raise ValueError(
+                    "dynamic_dcp requires decode_context_parallel_size=1 "
+                    "(static DCP must be disabled). Got "
+                    f"decode_context_parallel_size="
+                    f"{self.decode_context_parallel_size}")
+            max_dcp = self.dynamic_dcp_max_dcp_size
+            min_dcp = self.dynamic_dcp_min_dcp_size
+            total_gpus = (self.tensor_parallel_size
+                          * self.data_parallel_size)
+            if max_dcp != 0 and max_dcp > total_gpus:
+                raise ValueError(
+                    f"dynamic_dcp_max_dcp_size ({max_dcp}) must be <= "
+                    f"total_gpus ({total_gpus})")
+            if max_dcp != 0 and (max_dcp & (max_dcp - 1)) != 0:
+                raise ValueError(
+                    f"dynamic_dcp_max_dcp_size must be a power of 2, "
+                    f"got {max_dcp}")
+            if (min_dcp & (min_dcp - 1)) != 0 or min_dcp < 1:
+                raise ValueError(
+                    f"dynamic_dcp_min_dcp_size must be a power of 2 >= 1, "
+                    f"got {min_dcp}")
+            if max_dcp != 0 and min_dcp > max_dcp:
+                raise ValueError(
+                    f"dynamic_dcp_min_dcp_size ({min_dcp}) must be <= "
+                    f"dynamic_dcp_max_dcp_size ({max_dcp})")
+            valid_triggers = {"idle", "pressure", "threshold", ""}
+            triggers = set(self.dynamic_dcp_triggers.split(","))
+            invalid = triggers - valid_triggers
+            if invalid:
+                raise ValueError(
+                    f"Invalid dynamic_dcp_triggers: {invalid}. "
+                    f"Valid options: idle, pressure, threshold")
+            low = self.dynamic_dcp_pressure_low_watermark
+            high = self.dynamic_dcp_pressure_high_watermark
+            if not (0.0 < low < high <= 1.0):
+                raise ValueError(
+                    f"Watermarks must satisfy 0 < low < high <= 1, "
+                    f"got low={low}, high={high}")
+            # Validate idle_score_method
+            valid_score_methods = {"grpo", "current_len", "remaining_upper"}
+            if self.dynamic_dcp_idle_score_method not in valid_score_methods:
+                raise ValueError(
+                    f"Invalid dynamic_dcp_idle_score_method: "
+                    f"'{self.dynamic_dcp_idle_score_method}'. "
+                    f"Valid options: {valid_score_methods}")
+            # Validate max_dcp_size divides total_gpus
+            if max_dcp != 0 and total_gpus % max_dcp != 0:
+                raise ValueError(
+                    f"dynamic_dcp_max_dcp_size ({max_dcp}) must divide "
+                    f"total_gpus ({total_gpus}) evenly")
 
     @property
     def use_ray(self) -> bool:

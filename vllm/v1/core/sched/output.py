@@ -155,6 +155,15 @@ class CachedRequestData:
         )
 
 
+@dataclass
+class DCPUpgradeAction:
+    """Describes a DCP upgrade action for a single sequence."""
+    seq_id: str
+    old_dcp_size: int
+    new_dcp_size: int
+    new_dcp_group: list[int]
+
+
 @bc_linter_include
 @dataclass
 class SchedulerOutput:
@@ -206,6 +215,16 @@ class SchedulerOutput:
 
     # EC Cache Connector metadata
     ec_connector_metadata: ECConnectorMetadata | None = None
+
+    # === Dynamic DCP fields ===
+    # Per-sequence DCP size: req_id -> dcp_size
+    per_seq_dcp_size: dict[str, int] | None = None
+    # Per-sequence DCP group ranks: req_id -> list of GPU ranks
+    per_seq_dcp_group: dict[str, list[int]] | None = None
+    # DCP upgrade actions to execute before attention
+    dcp_upgrades: list[DCPUpgradeAction] | None = None
+    # Cross-DP borrowed sequences: gpu_rank -> list of req_ids
+    cross_dp_borrowed_seqs: dict[int, list[str]] | None = None
 
     @classmethod
     def make_empty(cls) -> "SchedulerOutput":

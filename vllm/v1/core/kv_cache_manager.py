@@ -140,6 +140,15 @@ class KVCacheManager:
             tuple(() for _ in range(self.num_kv_cache_groups))
         )
 
+        # Dynamic DCP: per-GPU KV block usage tracking
+        # Maps gpu_rank -> number of blocks used on that GPU
+        self._per_gpu_kv_blocks: dict[int, int] = {}
+        # Maps gpu_rank -> total block capacity on that GPU
+        self._per_gpu_kv_capacity: dict[int, int] = {}
+        self._dynamic_dcp_enabled = False
+        # Per-request DCP info: req_id -> (dcp_size, dcp_group, home_gpu)
+        self._req_dcp_info: dict[str, tuple[int, list[int], int]] = {}
+
     @property
     def usage(self) -> float:
         """Get the KV cache usage.
@@ -321,6 +330,28 @@ class KVCacheManager:
         )
         self.coordinator.cache_blocks(request, num_tokens_to_cache)
 
+        # Dynamic DCP: update per-GPU usage for newly allocated blocks
+        if self._dynamic_dcp_enabled and new_blocks:
+            num_new = sum(len(blks) for blks in new_blocks)
+            dcp_info = self._req_dcp_info.get(request.request_id)
+            if dcp_info is not None:
+                dcp_size, dcp_group, home_gpu = dcp_info
+            else:
+                dcp_size, dcp_group, home_gpu = 1, None, 0
+
+            if dcp_size > 1 and dcp_group and len(dcp_group) == dcp_size:
+                # DCP-aware: distribute new blocks across the DCP group
+                # using interleave (block_i -> dcp_group[block_i % dcp_size])
+                per_gpu = num_new // dcp_size
+                remainder = num_new % dcp_size
+                for i, gpu_rank in enumerate(dcp_group):
+                    count = per_gpu + (1 if i < remainder else 0)
+                    if count > 0:
+                        self.update_per_gpu_usage(gpu_rank, count)
+            else:
+                # Default: all blocks to home GPU
+                self.update_per_gpu_usage(home_gpu, num_new)
+
         return self.create_kv_cache_blocks(new_blocks)
 
     def free(self, request: Request) -> None:
@@ -331,7 +362,142 @@ class KVCacheManager:
         Args:
             request: The request to free the blocks.
         """
+        # Dynamic DCP: update per-GPU usage before freeing
+        if self._dynamic_dcp_enabled:
+            blocks = self.coordinator.get_blocks(request.request_id)
+            if blocks:
+                num_freed = sum(len(blks) for blks in blocks)
+                dcp_info = self._req_dcp_info.get(request.request_id)
+                if dcp_info is not None:
+                    dcp_size, dcp_group, home_gpu = dcp_info
+                else:
+                    dcp_size, dcp_group, home_gpu = 1, None, 0
+
+                if dcp_size > 1 and dcp_group and len(dcp_group) == dcp_size:
+                    per_gpu = num_freed // dcp_size
+                    remainder = num_freed % dcp_size
+                    for i, gpu_rank in enumerate(dcp_group):
+                        count = per_gpu + (1 if i < remainder else 0)
+                        if count > 0:
+                            self.update_per_gpu_usage(gpu_rank, -count)
+                else:
+                    self.update_per_gpu_usage(home_gpu, -num_freed)
+
         self.coordinator.free(request.request_id)
+
+    # === Dynamic DCP: per-GPU KV tracking ===
+
+    def init_per_gpu_tracking(
+        self, total_gpus: int, blocks_per_gpu: int
+    ) -> None:
+        """Initialize per-GPU KV block tracking for dynamic DCP."""
+        self._dynamic_dcp_enabled = True
+        for gpu_rank in range(total_gpus):
+            self._per_gpu_kv_blocks[gpu_rank] = 0
+            self._per_gpu_kv_capacity[gpu_rank] = blocks_per_gpu
+
+    def update_per_gpu_usage(
+        self, gpu_rank: int, delta_blocks: int
+    ) -> None:
+        """Update the block count for a specific GPU."""
+        if not self._dynamic_dcp_enabled:
+            return
+        self._per_gpu_kv_blocks[gpu_rank] = max(
+            0, self._per_gpu_kv_blocks.get(gpu_rank, 0) + delta_blocks
+        )
+
+    def get_per_gpu_usage(self) -> dict[int, float]:
+        """Return per-GPU KV cache usage ratios."""
+        if not self._dynamic_dcp_enabled:
+            return {}
+        return {
+            gpu: self._per_gpu_kv_blocks.get(gpu, 0)
+            / max(self._per_gpu_kv_capacity.get(gpu, 1), 1)
+            for gpu in self._per_gpu_kv_capacity
+        }
+
+    def get_available_blocks(self, gpu_ranks: list[int]) -> int:
+        """Return total available blocks across specified GPUs."""
+        if not self._dynamic_dcp_enabled:
+            return 0
+        return sum(
+            self._per_gpu_kv_capacity.get(r, 0)
+            - self._per_gpu_kv_blocks.get(r, 0)
+            for r in gpu_ranks
+        )
+
+    def check_per_gpu_capacity(
+        self, dcp_group: list[int], blocks_needed: int
+    ) -> bool:
+        """Check if each GPU in the DCP group has enough capacity.
+
+        Returns True if all GPUs can accommodate their share of blocks.
+        """
+        if not self._dynamic_dcp_enabled or not dcp_group:
+            return True
+        dcp_size = len(dcp_group)
+        per_gpu = blocks_needed // dcp_size
+        remainder = blocks_needed % dcp_size
+        for i, gpu_rank in enumerate(dcp_group):
+            needed = per_gpu + (1 if i < remainder else 0)
+            available = (self._per_gpu_kv_capacity.get(gpu_rank, 0)
+                         - self._per_gpu_kv_blocks.get(gpu_rank, 0))
+            if needed > available:
+                return False
+        return True
+
+    def redistribute_usage(
+        self,
+        home_gpu: int,
+        old_dcp_size: int,
+        new_dcp_size: int,
+        num_blocks: int,
+    ) -> None:
+        """Redistribute per-GPU usage tracking when a sequence's DCP changes.
+
+        Handles multi-level upgrades correctly by deducting from all GPUs
+        in the old group and redistributing across the new group.
+        """
+        if not self._dynamic_dcp_enabled or old_dcp_size >= new_dcp_size:
+            return
+        # Deduct from old group (handle remainder precisely)
+        old_start = (home_gpu // old_dcp_size) * old_dcp_size
+        old_per_gpu = num_blocks // old_dcp_size
+        old_remainder = num_blocks % old_dcp_size
+        for i, gpu in enumerate(
+            range(old_start, old_start + old_dcp_size)
+        ):
+            count = old_per_gpu + (1 if i < old_remainder else 0)
+            self.update_per_gpu_usage(gpu, -count)
+        # Distribute to new group (handle remainder precisely)
+        new_start = (home_gpu // new_dcp_size) * new_dcp_size
+        new_per_gpu = num_blocks // new_dcp_size
+        new_remainder = num_blocks % new_dcp_size
+        for i, gpu in enumerate(
+            range(new_start, new_start + new_dcp_size)
+        ):
+            count = new_per_gpu + (1 if i < new_remainder else 0)
+            self.update_per_gpu_usage(gpu, count)
+
+    def set_request_dcp_info(
+        self,
+        req_id: str,
+        dcp_size: int,
+        dcp_group: list[int],
+        home_gpu: int,
+    ) -> None:
+        """Set or update DCP info for a request."""
+        self._req_dcp_info[req_id] = (dcp_size, dcp_group, home_gpu)
+
+    def clear_request_dcp_info(self, req_id: str) -> None:
+        """Clear DCP info for a completed/freed request."""
+        self._req_dcp_info.pop(req_id, None)
+
+    def get_request_dcp_info(
+        self, req_id: str
+    ) -> tuple[int, list[int], int] | None:
+        """Get DCP info for a request, or None if not tracked."""
+        return self._req_dcp_info.get(req_id)
 
     def reset_prefix_cache(self) -> bool:
         """Reset prefix cache. This function may be used in RLHF

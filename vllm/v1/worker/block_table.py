@@ -1,6 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+from dataclasses import dataclass
+
 import numpy as np
 import torch
 
@@ -10,6 +12,14 @@ from vllm.utils.math_utils import cdiv
 from vllm.v1.utils import CpuGpuBuffer
 
 logger = init_logger(__name__)
+
+
+@dataclass
+class BlockMoveOp:
+    """Describes a KV cache block move between GPUs."""
+    block_id: int
+    src_gpu: int
+    dst_gpu: int
 
 
 class BlockTable:
@@ -96,6 +106,32 @@ class BlockTable:
             self.dcp_rank = 0
         self.cp_kv_cache_interleave_size = cp_kv_cache_interleave_size
 
+        # Lazy-initialized global rank for per-seq DCP rank computation.
+        # Set to None here; resolved on first use via _get_global_rank()
+        # to avoid issues when BlockTable is created before dist init.
+        self._my_global_rank: int | None = None
+
+        # Dynamic DCP: per-request DCP size tracking
+        # Default all to 1 (no DCP). Updated when dynamic DCP is active.
+        self.per_req_dcp_size = np.ones(max_num_reqs, dtype=np.int32)
+        self.per_req_dcp_group: dict[int, list[int]] = {}  # row_idx -> gpu ranks
+
+    @property
+    def my_global_rank(self) -> int:
+        """Lazily resolve global rank to handle BlockTable created before
+        distributed initialization."""
+        if self._my_global_rank is None:
+            try:
+                from vllm.distributed.parallel_state import get_world_group
+                self._my_global_rank = get_world_group().rank_in_group
+            except (AssertionError, ImportError):
+                self._my_global_rank = 0
+        return self._my_global_rank
+
+    @my_global_rank.setter
+    def my_global_rank(self, value: int) -> None:
+        self._my_global_rank = value
+
     def append_row(
         self,
         block_ids: list[int],
@@ -116,6 +152,9 @@ class BlockTable:
 
     def add_row(self, block_ids: list[int], row_idx: int) -> None:
         self.num_blocks_per_row[row_idx] = 0
+        # Reset DCP info for new row (default dcp=1)
+        self.per_req_dcp_size[row_idx] = 1
+        self.per_req_dcp_group.pop(row_idx, None)
         self.append_row(block_ids, row_idx)
 
     def move_row(self, src: int, tgt: int) -> None:
@@ -123,11 +162,23 @@ class BlockTable:
         block_table_np = self.block_table.np
         block_table_np[tgt, :num_blocks] = block_table_np[src, :num_blocks]
         self.num_blocks_per_row[tgt] = num_blocks
+        # Sync dynamic DCP info
+        self.per_req_dcp_size[tgt] = self.per_req_dcp_size[src]
+        if src in self.per_req_dcp_group:
+            self.per_req_dcp_group[tgt] = self.per_req_dcp_group.pop(src)
 
     def swap_row(self, src: int, tgt: int) -> None:
         src_tgt, tgt_src = [src, tgt], [tgt, src]
         self.num_blocks_per_row[src_tgt] = self.num_blocks_per_row[tgt_src]
         self.block_table.np[src_tgt] = self.block_table.np[tgt_src]
+        # Sync dynamic DCP info
+        self.per_req_dcp_size[src_tgt] = self.per_req_dcp_size[tgt_src]
+        src_group = self.per_req_dcp_group.pop(src, None)
+        tgt_group = self.per_req_dcp_group.pop(tgt, None)
+        if tgt_group is not None:
+            self.per_req_dcp_group[src] = tgt_group
+        if src_group is not None:
+            self.per_req_dcp_group[tgt] = src_group
 
     def compute_slot_mapping(
         self, req_indices: np.ndarray, positions: np.ndarray
@@ -141,6 +192,22 @@ class BlockTable:
         total_cp_world_size = self.pcp_world_size * self.dcp_world_size
         total_cp_rank = self.pcp_rank * self.dcp_world_size + self.dcp_rank
         if total_cp_world_size > 1:
+            # Check if any request has a per-seq DCP override
+            unique_req_indices = np.unique(req_indices)
+            per_seq_dcp_sizes = self.per_req_dcp_size[unique_req_indices]
+            has_mixed_dcp = (
+                np.any(per_seq_dcp_sizes != per_seq_dcp_sizes[0])
+                or (per_seq_dcp_sizes[0] != self.dcp_world_size
+                    and per_seq_dcp_sizes[0] != 1)
+            )
+
+            if has_mixed_dcp:
+                # Per-sequence DCP: compute slot mapping per-token using
+                # each request's own DCP size
+                self._compute_slot_mapping_per_seq_dcp(
+                    req_indices, positions)
+                return
+
             # Note(hc): The DCP implement store kvcache with an interleave
             # style, the kvcache for the token whose token_idx is i is
             # always stored on the GPU whose dcp_rank equals i % cp_world_size:
@@ -188,6 +255,65 @@ class BlockTable:
                 block_offsets,
                 out=self.slot_mapping.np[: req_indices.shape[0]],
             )
+
+    def _compute_slot_mapping_per_seq_dcp(
+        self, req_indices: np.ndarray, positions: np.ndarray
+    ) -> None:
+        """Compute slot mapping when requests have different DCP sizes.
+
+        Each request uses its own DCP size and DCP group for rank calculation.
+        Tokens belonging to other DCP ranks get slot=-1.
+        """
+        n = req_indices.shape[0]
+        # Get per-token DCP size from per-request array
+        per_token_dcp = self.per_req_dcp_size[req_indices]
+
+        # Compute per-token DCP rank based on each request's DCP group
+        # For requests with a DCP group, find this GPU's rank within that group
+        per_token_dcp_rank = np.zeros(n, dtype=np.int32)
+        unique_reqs = np.unique(req_indices)
+        for row_idx in unique_reqs:
+            token_mask = req_indices == row_idx
+            dcp_group = self.per_req_dcp_group.get(int(row_idx))
+            if dcp_group is not None and self.my_global_rank in dcp_group:
+                rank_in_group = dcp_group.index(self.my_global_rank)
+            else:
+                # Not in this seq's DCP group, or dcp=1 (use global rank)
+                rank_in_group = self.dcp_rank
+            per_token_dcp_rank[token_mask] = rank_in_group
+
+        # Effective CP world size per token
+        per_token_cp = self.pcp_world_size * per_token_dcp
+        total_cp_rank = self.pcp_rank * per_token_dcp + per_token_dcp_rank
+
+        # Virtual block size per token
+        virtual_block_size = self.block_size * per_token_cp
+
+        block_table_indices = (
+            req_indices * self.max_num_blocks_per_req
+            + positions // virtual_block_size
+        )
+        block_numbers = self.block_table.np.ravel()[block_table_indices]
+
+        virtual_block_offsets = positions % virtual_block_size
+
+        # Mask: token is local if its interleave rank matches this rank
+        mask = (
+            virtual_block_offsets
+            // self.cp_kv_cache_interleave_size
+            % per_token_cp
+            == total_cp_rank
+        )
+
+        block_offsets = (
+            virtual_block_offsets
+            // (per_token_cp * self.cp_kv_cache_interleave_size)
+            * self.cp_kv_cache_interleave_size
+            + virtual_block_offsets % self.cp_kv_cache_interleave_size
+        )
+
+        slot_mapping = block_numbers * self.block_size + block_offsets
+        self.slot_mapping.np[:n] = np.where(mask, slot_mapping, -1)
 
     def commit_block_table(self, num_reqs: int) -> None:
         self.block_table.copy_to_gpu(num_reqs)
@@ -247,6 +373,54 @@ class BlockTable:
         return CpuGpuBuffer(
             *size, dtype=dtype, device=self.device, pin_memory=self.pin_memory
         )
+
+    # === Dynamic DCP methods ===
+
+    def set_req_dcp_info(
+        self, row_idx: int, dcp_size: int, dcp_group: list[int]
+    ) -> None:
+        """Set/update the DCP info for a request at the given row index."""
+        self.per_req_dcp_size[row_idx] = dcp_size
+        self.per_req_dcp_group[row_idx] = dcp_group
+
+    def get_req_dcp_size(self, row_idx: int) -> int:
+        """Get the DCP size for a request at the given row index."""
+        return int(self.per_req_dcp_size[row_idx])
+
+    def compute_block_moves(
+        self,
+        row_idx: int,
+        old_dcp_size: int,
+        new_dcp_size: int,
+        old_dcp_group: list[int],
+        new_dcp_group: list[int],
+    ) -> list[BlockMoveOp]:
+        """Compute block moves needed when upgrading DCP for a request.
+
+        Uses interleave rule: block i is assigned to
+        dcp_group[i % dcp_size].
+        """
+        num_blocks = self.num_blocks_per_row[row_idx]
+        block_table_np = self.block_table.np
+        moves = []
+        for block_idx in range(num_blocks):
+            block_id = int(block_table_np[row_idx, block_idx])
+            old_gpu = old_dcp_group[block_idx % old_dcp_size]
+            new_gpu = new_dcp_group[block_idx % new_dcp_size]
+            if old_gpu != new_gpu:
+                moves.append(BlockMoveOp(
+                    block_id=block_id,
+                    src_gpu=old_gpu,
+                    dst_gpu=new_gpu,
+                ))
+        # Update DCP info after computing moves
+        self.set_req_dcp_info(row_idx, new_dcp_size, new_dcp_group)
+        return moves
+
+    def clear_req_dcp_info(self, row_idx: int) -> None:
+        """Clear DCP info for a completed/freed request."""
+        self.per_req_dcp_size[row_idx] = 1
+        self.per_req_dcp_group.pop(row_idx, None)
 
 
 class MultiGroupBlockTable:
