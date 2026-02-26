@@ -33,7 +33,7 @@ if is_flash_attn_varlen_func_available():
     )
 from vllm.config import VllmConfig, get_current_vllm_config, get_layers_from_vllm_config
 from vllm.config.cache import CacheDType
-from vllm.distributed.parallel_state import get_dcp_group
+from vllm.distributed.parallel_state import get_dcp_group, get_rcp_group
 from vllm.logger import init_logger
 from vllm.model_executor.layers.batch_invariant import (
     vllm_is_batch_invariant,
@@ -47,6 +47,7 @@ from vllm.v1.attention.backends.utils import (
     get_dcp_local_seq_lens,
     get_kv_cache_layout,
 )
+from vllm.v1.attention.backends.rcp_attention import RcpAttentionExecutor
 from vllm.v1.kv_cache_interface import AttentionSpec
 
 logger = init_logger(__name__)
@@ -213,6 +214,12 @@ class FlashAttentionMetadata:
 
     causal: bool = True
 
+    # RCP (rollout context parallelism)
+    rcp_enabled: bool = False
+    rcp_request_sizes: torch.Tensor | None = None
+    rcp_max_reqs: int = 0
+    rcp_max_size: int = 1
+
 
 def _get_sliding_window_configs(
     vllm_config: VllmConfig,
@@ -288,6 +295,10 @@ class FlashAttentionMetadataBuilder(AttentionMetadataBuilder[FlashAttentionMetad
 
         self.cp_kv_cache_interleave_size = (
             self.parallel_config.cp_kv_cache_interleave_size
+        )
+        self.enable_rcp = (
+            self.parallel_config.rcp_config.enable_rcp
+            and self.parallel_config.rcp_config.max_rcp_size > 1
         )
 
         self.use_full_cuda_graph = (
@@ -490,6 +501,11 @@ class FlashAttentionMetadataBuilder(AttentionMetadataBuilder[FlashAttentionMetad
             prefix_scheduler_metadata=prefix_scheduler_metadata,
             max_num_splits=max_num_splits,
             causal=causal,
+            rcp_enabled=self.enable_rcp
+            and common_attn_metadata.rcp_request_sizes is not None,
+            rcp_request_sizes=common_attn_metadata.rcp_request_sizes,
+            rcp_max_reqs=common_attn_metadata.rcp_max_reqs,
+            rcp_max_size=common_attn_metadata.rcp_max_size,
         )
         return attn_metadata
 
@@ -555,6 +571,32 @@ class FlashAttentionImpl(AttentionImpl):
                 "Sinks must have the same number of heads as the number of "
                 "heads in the layer"
             )
+
+        try:
+            self.dcp_world_size = get_dcp_group().world_size
+            self.dcp_rank = get_dcp_group().rank_in_group
+        except AssertionError:
+            self.dcp_world_size = 1
+            self.dcp_rank = 0
+
+        vllm_config = get_current_vllm_config()
+        rcp_config = vllm_config.parallel_config.rcp_config
+        self.rcp_executor: RcpAttentionExecutor | None = None
+        if rcp_config.enable_rcp and rcp_config.max_rcp_size > 1:
+            try:
+                rcp_group = get_rcp_group()
+                self.rcp_executor = RcpAttentionExecutor(
+                    rcp_group=rcp_group,
+                    max_rcp_size=rcp_config.max_rcp_size,
+                    max_rcp_reqs=rcp_config.max_rcp_reqs,
+                    scale=self.scale,
+                    sliding_window=self.sliding_window,
+                    alibi_slopes=self.alibi_slopes,
+                    logits_soft_cap=self.logits_soft_cap,
+                    fa_version=self.vllm_flash_attn_version,
+                )
+            except AssertionError:
+                self.rcp_executor = None
 
         self.supports_quant_query_input = True
 
@@ -669,6 +711,28 @@ class FlashAttentionImpl(AttentionImpl):
 
             descale_shape = (cu_seqlens_q.shape[0] - 1, self.num_kv_heads)
 
+            if (
+                self.rcp_executor is not None
+                and attn_metadata.rcp_enabled
+                and attn_metadata.rcp_request_sizes is not None
+                and key is not None
+                and value is not None
+                and attn_metadata.max_query_len == 1
+            ):
+                self.rcp_executor.forward(
+                    query[:num_actual_tokens],
+                    key[:num_actual_tokens],
+                    value[:num_actual_tokens],
+                    key_cache,
+                    value_cache,
+                    output[:num_actual_tokens],
+                    attn_metadata,
+                    attn_metadata.rcp_request_sizes,
+                    q_descale=layer._q_scale.expand(descale_shape),
+                    k_descale=layer._k_scale.expand(descale_shape),
+                    v_descale=layer._v_scale.expand(descale_shape),
+                )
+                return output
             if self.dcp_world_size > 1:
                 self._forward_with_dcp(
                     query[:num_actual_tokens],

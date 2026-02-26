@@ -1088,6 +1088,13 @@ def get_dcp_group() -> GroupCoordinator:
 # kept for backward compatibility
 get_context_model_parallel_group = get_dcp_group
 
+_RCP: GroupCoordinator | None = None
+
+
+def get_rcp_group() -> GroupCoordinator:
+    assert _RCP is not None, "rollout context model parallel group is not initialized"
+    return _RCP
+
 _PP: GroupCoordinator | None = None
 
 
@@ -1391,6 +1398,30 @@ def initialize_model_parallel(
         group_ranks, get_world_group().local_rank, backend, group_name="dp"
     )
 
+    global _RCP
+    assert _RCP is None, "rollout context model parallel group is already initialized"
+    if (
+        config is not None
+        and config.parallel_config.rcp_config.enable_rcp
+        and config.parallel_config.rcp_config.max_rcp_size > 1
+    ):
+        max_rcp_size = config.parallel_config.rcp_config.max_rcp_size
+        if data_parallel_size % max_rcp_size != 0:
+            raise ValueError(
+                "data_parallel_size must be divisible by max_rcp_size, "
+                f"got data_parallel_size={data_parallel_size}, "
+                f"max_rcp_size={max_rcp_size}."
+            )
+
+        per_dp_rows = all_ranks.transpose(1, 4).reshape(-1, data_parallel_size)
+        group_ranks = []
+        for row in per_dp_rows:
+            for base in range(0, data_parallel_size, max_rcp_size):
+                group_ranks.append(row[base : base + max_rcp_size].tolist())
+        _RCP = init_model_parallel_group(
+            group_ranks, get_world_group().local_rank, backend, group_name="rcp"
+        )
+
     global _EP
     assert _EP is None, "expert parallel group is already initialized"
     group_ranks = (
@@ -1411,13 +1442,14 @@ def initialize_model_parallel(
     logger.info_once(
         "rank %s in world size %s is assigned as "
         "DP rank %s, PP rank %s, PCP rank %s, "
-        "TP rank %s, EP rank %s",
+        "TP rank %s, RCP rank %s, EP rank %s",
         rank,
         world_size,
         _DP.rank_in_group,
         _PP.rank_in_group,
         _PCP.rank_in_group,
         _TP.rank_in_group,
+        _RCP.rank_in_group if _RCP is not None else 0,
         _EP.rank_in_group,
     )
 
@@ -1474,6 +1506,8 @@ def prepare_communication_buffer_for_model(model: torch.nn.Module):
         _TP.prepare_communication_buffer_for_model(model)
     if _PCP is not None:
         _PCP.prepare_communication_buffer_for_model(model)
+    if _RCP is not None:
+        _RCP.prepare_communication_buffer_for_model(model)
     if _PP is not None:
         _PP.prepare_communication_buffer_for_model(model)
     if _DP is not None:
@@ -1558,6 +1592,11 @@ def destroy_model_parallel():
     if _PCP:
         _PCP.destroy()
     _PCP = None
+
+    global _RCP
+    if _RCP:
+        _RCP.destroy()
+    _RCP = None
 
     global _PP
     if _PP:

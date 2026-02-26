@@ -51,6 +51,7 @@ from vllm.config import (
     ParallelConfig,
     PoolerConfig,
     ProfilerConfig,
+    RcpConfig,
     SchedulerConfig,
     SpeculativeConfig,
     StructuredOutputsConfig,
@@ -140,6 +141,17 @@ def union_dict_and_str(val: str) -> str | dict[str, str] | None:
     if not re.match(r"(?s)^\s*{.*}\s*$", val):
         return str(val)
     return optional_type(json.loads)(val)
+
+
+def parse_int_csv(val: str) -> list[int]:
+    if not val:
+        return []
+    try:
+        return [int(x.strip()) for x in val.split(",") if x.strip()]
+    except ValueError as e:
+        raise argparse.ArgumentTypeError(
+            f"Expected a comma-separated list of integers, got: {val}"
+        ) from e
 
 
 def is_type(type_hint: TypeHint, type: TypeHintT) -> TypeIs[TypeHintT]:
@@ -399,6 +411,16 @@ class EngineArgs:
     decode_context_parallel_size: int = ParallelConfig.decode_context_parallel_size
     dcp_kv_cache_interleave_size: int = ParallelConfig.dcp_kv_cache_interleave_size
     cp_kv_cache_interleave_size: int = ParallelConfig.cp_kv_cache_interleave_size
+    enable_rcp: bool = RcpConfig.enable_rcp
+    max_rcp_size: int = RcpConfig.max_rcp_size
+    rcp_schedule_policy: str = RcpConfig.rcp_schedule_policy
+    rcp_kv_cache_sync_interval: int = RcpConfig.rcp_kv_cache_sync_interval
+    rcp_upgrade_seq_len_thresholds: list[int] = dataclasses.field(
+        default_factory=lambda: list(RcpConfig().rcp_upgrade_seq_len_thresholds)
+    )
+    rcp_migration_mode: str = RcpConfig.rcp_migration_mode
+    rcp_migration_layers_per_batch: int = RcpConfig.rcp_migration_layers_per_batch
+    max_rcp_reqs: int = RcpConfig.max_rcp_reqs
     data_parallel_size: int = ParallelConfig.data_parallel_size
     data_parallel_rank: int | None = None
     data_parallel_start_rank: int | None = None
@@ -590,6 +612,10 @@ class EngineArgs:
             self.attention_config = AttentionConfig(**self.attention_config)
         if isinstance(self.eplb_config, dict):
             self.eplb_config = EPLBConfig(**self.eplb_config)
+        if isinstance(self.rcp_upgrade_seq_len_thresholds, str):
+            self.rcp_upgrade_seq_len_thresholds = parse_int_csv(
+                self.rcp_upgrade_seq_len_thresholds
+            )
         # Setup plugins
         from vllm.plugins import load_general_plugins
 
@@ -785,6 +811,57 @@ class EngineArgs:
         parallel_group.add_argument(
             "--cp-kv-cache-interleave-size",
             **parallel_kwargs["cp_kv_cache_interleave_size"],
+        )
+        parallel_group.add_argument(
+            "--enable-rcp",
+            action=argparse.BooleanOptionalAction,
+            default=RcpConfig.enable_rcp,
+            help="Enable rollout context parallelism (RCP).",
+        )
+        parallel_group.add_argument(
+            "--max-rcp-size",
+            type=int,
+            default=RcpConfig.max_rcp_size,
+            help="Maximum RCP size, must be a power of two and <= data_parallel_size.",
+        )
+        parallel_group.add_argument(
+            "--max-rcp-reqs",
+            type=int,
+            default=RcpConfig.max_rcp_reqs,
+            help="Maximum number of rcp_size>1 requests scheduled per DP step.",
+        )
+        parallel_group.add_argument(
+            "--rcp-schedule-policy",
+            type=str,
+            choices=["dynamic", "static"],
+            default=RcpConfig.rcp_schedule_policy,
+            help="RCP scheduler policy.",
+        )
+        parallel_group.add_argument(
+            "--rcp-kv-cache-sync-interval",
+            type=int,
+            default=RcpConfig.rcp_kv_cache_sync_interval,
+            help="Steps between DP KV cache usage synchronization.",
+        )
+        parallel_group.add_argument(
+            "--rcp-upgrade-seq-len-thresholds",
+            type=parse_int_csv,
+            default=list(RcpConfig().rcp_upgrade_seq_len_thresholds),
+            metavar="CSV",
+            help="Comma-separated sequence length thresholds for RCP upgrades.",
+        )
+        parallel_group.add_argument(
+            "--rcp-migration-mode",
+            type=str,
+            choices=["serial", "parallel"],
+            default=RcpConfig.rcp_migration_mode,
+            help="KV migration execution mode for RCP.",
+        )
+        parallel_group.add_argument(
+            "--rcp-migration-layers-per-batch",
+            type=int,
+            default=RcpConfig.rcp_migration_layers_per_batch,
+            help="Number of layers transferred per RCP migration batch.",
         )
         parallel_group.add_argument(
             "--prefill-context-parallel-size",
@@ -1422,6 +1499,22 @@ class EngineArgs:
             f"tp_size={self.tensor_parallel_size} must be divisible by"
             f"dcp_size={self.decode_context_parallel_size}."
         )
+        if self.enable_rcp:
+            if self.decode_context_parallel_size > 1:
+                raise ValueError(
+                    "RCP and DCP cannot be enabled together. "
+                    "Please set --decode-context-parallel-size 1."
+                )
+            if self.max_rcp_size > self.data_parallel_size:
+                raise ValueError(
+                    "max_rcp_size must be <= data_parallel_size, "
+                    f"got max_rcp_size={self.max_rcp_size}, "
+                    f"data_parallel_size={self.data_parallel_size}."
+                )
+            if self.data_parallel_size % self.max_rcp_size != 0:
+                raise ValueError(
+                    "data_parallel_size must be divisible by max_rcp_size."
+                )
 
         cache_config = CacheConfig(
             block_size=self.block_size,
@@ -1605,6 +1698,17 @@ class EngineArgs:
             model_config.skip_tokenizer_init = True
             logger.info("Skipping tokenizer initialization for tokens-only mode.")
 
+        rcp_config = RcpConfig(
+            enable_rcp=self.enable_rcp,
+            max_rcp_size=self.max_rcp_size,
+            rcp_schedule_policy=self.rcp_schedule_policy,
+            rcp_kv_cache_sync_interval=self.rcp_kv_cache_sync_interval,
+            rcp_upgrade_seq_len_thresholds=self.rcp_upgrade_seq_len_thresholds,
+            rcp_migration_mode=self.rcp_migration_mode,
+            rcp_migration_layers_per_batch=self.rcp_migration_layers_per_batch,
+            max_rcp_reqs=self.max_rcp_reqs,
+        )
+
         parallel_config = ParallelConfig(
             pipeline_parallel_size=self.pipeline_parallel_size,
             tensor_parallel_size=self.tensor_parallel_size,
@@ -1641,6 +1745,7 @@ class EngineArgs:
             decode_context_parallel_size=self.decode_context_parallel_size,
             dcp_kv_cache_interleave_size=self.dcp_kv_cache_interleave_size,
             cp_kv_cache_interleave_size=self.cp_kv_cache_interleave_size,
+            rcp_config=rcp_config,
             _api_process_count=self._api_process_count,
             _api_process_rank=self._api_process_rank,
         )

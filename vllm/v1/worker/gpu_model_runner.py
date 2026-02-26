@@ -174,6 +174,7 @@ from .utils import (
 if TYPE_CHECKING:
     from vllm.model_executor.model_loader.tensorizer import TensorizerConfig
     from vllm.v1.core.sched.output import GrammarOutput, SchedulerOutput
+    from vllm.v1.core.sched.rcp_output import RcpSchedulerOutput
 
 logger = init_logger(__name__)
 
@@ -363,6 +364,7 @@ class GPUModelRunner(
         # self.model: nn.Module  # Set after load_model
         # Initialize in initialize_kv_cache
         self.kv_caches: list[torch.Tensor] = []
+        self._layer_kv_caches: dict[str, torch.Tensor] = {}
         # Initialize in initialize_kv_cache_tensors
         self.cross_layers_kv_cache: torch.Tensor | None = None
         self.cross_layers_attn_backend: type[AttentionBackend] | None = None
@@ -486,6 +488,10 @@ class GPUModelRunner(
         self.encoder_seq_lens = self._make_buffer(self.max_num_reqs, dtype=torch.int32)
         if self.dcp_world_size > 1:
             self.dcp_local_seq_lens = self._make_buffer(
+                self.max_num_reqs, dtype=torch.int32
+            )
+        if self.parallel_config.rcp_config.enable_rcp:
+            self.rcp_request_sizes = self._make_buffer(
                 self.max_num_reqs, dtype=torch.int32
             )
         # Because inputs_embeds may be bfloat16 and we don't need a numpy
@@ -1525,6 +1531,7 @@ class GPUModelRunner(
         use_spec_decode: bool = False,
         for_cudagraph_capture: bool = False,
         num_scheduled_tokens: dict[str, int] | None = None,
+        rcp_output: "RcpSchedulerOutput | None" = None,
         cascade_attn_prefix_lens: list[list[int]] | None = None,
     ) -> tuple[PerLayerAttnMetadata, CommonAttentionMetadata | None]:
         """
@@ -1586,6 +1593,23 @@ class GPUModelRunner(
             dcp_local_seq_lens = self.dcp_local_seq_lens.gpu[:num_reqs_padded]
             dcp_local_seq_lens_cpu = self.dcp_local_seq_lens.cpu[:num_reqs_padded]
 
+        rcp_request_sizes, rcp_request_sizes_cpu = None, None
+        rcp_max_reqs = 0
+        rcp_max_size = 1
+        if self.parallel_config.rcp_config.enable_rcp:
+            self.rcp_request_sizes.cpu[:num_reqs].fill_(1)
+            if rcp_output is not None:
+                for req_idx, req_id in enumerate(self.input_batch.req_ids[:num_reqs]):
+                    self.rcp_request_sizes.cpu[req_idx] = (
+                        rcp_output.request_rcp_sizes.get(req_id, 1)
+                    )
+                rcp_max_size = rcp_output.max_rcp_size
+            self.rcp_request_sizes.cpu[num_reqs:].fill_(1)
+            self.rcp_request_sizes.copy_to_gpu(num_reqs_padded)
+            rcp_request_sizes = self.rcp_request_sizes.gpu[:num_reqs_padded]
+            rcp_request_sizes_cpu = self.rcp_request_sizes.cpu[:num_reqs_padded]
+            rcp_max_reqs = self.parallel_config.rcp_config.max_rcp_reqs
+
         spec_decode_common_attn_metadata = None
 
         # Prepare the attention metadata for each KV cache group and make layers
@@ -1641,6 +1665,10 @@ class GPUModelRunner(
                 encoder_seq_lens_cpu=encoder_seq_lens_cpu,
                 dcp_local_seq_lens=dcp_local_seq_lens,
                 dcp_local_seq_lens_cpu=dcp_local_seq_lens_cpu,
+                rcp_request_sizes=rcp_request_sizes,
+                rcp_request_sizes_cpu=rcp_request_sizes_cpu,
+                rcp_max_reqs=rcp_max_reqs,
+                rcp_max_size=rcp_max_size,
             )
 
             if self.speculative_config and spec_decode_common_attn_metadata is None:
@@ -3035,6 +3063,7 @@ class GPUModelRunner(
                         logits_indices=logits_indices,
                         use_spec_decode=use_spec_decode,
                         num_scheduled_tokens=scheduler_output.num_scheduled_tokens,
+                        rcp_output=scheduler_output.rcp_output,
                         cascade_attn_prefix_lens=cascade_attn_prefix_lens,
                     )
                 )
@@ -5352,6 +5381,7 @@ class GPUModelRunner(
         kv_caches = self.initialize_kv_cache_tensors(
             kv_cache_config, kernel_block_sizes
         )
+        self._layer_kv_caches = kv_caches
 
         if self.speculative_config and self.speculative_config.use_eagle():
             assert isinstance(self.drafter, EagleProposer)
@@ -5383,6 +5413,48 @@ class GPUModelRunner(
                     f"{layer_impl.__class__.__name__} "
                     "does not return the softmax lse for decode."
                 )
+
+    def get_request_block_ids_for_rcp(
+        self, request_id: str
+    ) -> tuple[list[int], ...] | None:
+        req_state = self.requests.get(request_id)
+        if req_state is None:
+            return None
+        return tuple(list(group) for group in req_state.block_ids)
+
+    def set_request_block_ids_for_rcp(
+        self, request_id: str, block_ids: tuple[list[int], ...]
+    ) -> bool:
+        req_state = self.requests.get(request_id)
+        if req_state is None:
+            return False
+
+        normalized = tuple(list(group) for group in block_ids)
+        req_state.block_ids = normalized
+        req_index = self.input_batch.req_id_to_index.get(request_id)
+        if req_index is not None:
+            self.input_batch.block_table.add_row(normalized, req_index)
+        return True
+
+    def get_kv_cache_tensors_for_rcp(self) -> list[list[torch.Tensor]]:
+        if not self._layer_kv_caches:
+            return []
+
+        kv_groups: list[list[torch.Tensor]] = []
+        for kv_group in self.kv_cache_config.kv_cache_groups:
+            tensors: list[torch.Tensor] = []
+            seen: set[int] = set()
+            for layer_name in kv_group.layer_names:
+                tensor = self._layer_kv_caches.get(layer_name)
+                if tensor is None:
+                    continue
+                tensor_id = id(tensor)
+                if tensor_id in seen:
+                    continue
+                seen.add(tensor_id)
+                tensors.append(tensor)
+            kv_groups.append(tensors)
+        return kv_groups
 
     def may_add_encoder_only_layers_to_kv_cache_config(self) -> None:
         """

@@ -30,6 +30,7 @@ from vllm.distributed.kv_transfer import (
 from vllm.distributed.parallel_state import (
     get_pcp_group,
     get_pp_group,
+    get_rcp_group,
     get_tp_group,
 )
 from vllm.logger import init_logger
@@ -46,12 +47,14 @@ from vllm.utils.mem_utils import MemorySnapshot, memory_profiling
 from vllm.v1.core.sched.output import GrammarOutput, SchedulerOutput
 from vllm.v1.engine import ReconfigureDistributedRequest, ReconfigureRankType
 from vllm.v1.kv_cache_interface import KVCacheConfig, KVCacheSpec
+from vllm.v1.core.rcp_kv_cache_migrator import RcpKVCacheMigrator
 from vllm.v1.outputs import (
     AsyncModelRunnerOutput,
     DraftTokenIds,
     ModelRunnerOutput,
 )
 from vllm.v1.utils import report_usage_stats
+from vllm.v1.worker.rcp_worker import RcpWorkerCoordinator
 from vllm.v1.worker.utils import is_residual_scattered_for_sp
 from vllm.v1.worker.worker_base import WorkerBase
 
@@ -109,6 +112,8 @@ class Worker(WorkerBase):
             self.profiler = None
 
         self.use_v2_model_runner = envs.VLLM_USE_V2_MODEL_RUNNER
+        self.rcp_worker_coordinator: RcpWorkerCoordinator | None = None
+        self._pending_rcp_completed_migrations: set[str] = set()
 
     def sleep(self, level: int = 1) -> None:
         from vllm.device_allocator.cumem import CuMemAllocator
@@ -271,6 +276,22 @@ class Worker(WorkerBase):
             )
 
             self.model_runner = GPUModelRunnerV1(self.vllm_config, self.device)
+
+        if self.parallel_config.rcp_config.enable_rcp and not self.use_v2_model_runner:
+            try:
+                rcp_group = get_rcp_group()
+            except AssertionError:
+                rcp_group = None
+            self.rcp_worker_coordinator = RcpWorkerCoordinator(
+                self.parallel_config.rcp_config,
+                RcpKVCacheMigrator(
+                    self.parallel_config.rcp_config,
+                    rcp_group=rcp_group,
+                    get_block_ids_fn=self.model_runner.get_request_block_ids_for_rcp,
+                    set_block_ids_fn=self.model_runner.set_request_block_ids_for_rcp,
+                    get_kv_cache_tensors_fn=self.model_runner.get_kv_cache_tensors_for_rcp,
+                ),
+            )
 
         if self.rank == 0:
             # If usage stat is enabled, collect relevant info.
@@ -564,7 +585,20 @@ class Worker(WorkerBase):
     def sample_tokens(
         self, grammar_output: "GrammarOutput | None"
     ) -> ModelRunnerOutput | AsyncModelRunnerOutput:
-        return self.model_runner.sample_tokens(grammar_output)
+        output = self.model_runner.sample_tokens(grammar_output)
+        if self.rcp_worker_coordinator is not None:
+            self._pending_rcp_completed_migrations.update(
+                self.rcp_worker_coordinator.poll_completed_migrations()
+            )
+        if (
+            isinstance(output, ModelRunnerOutput)
+            and self._pending_rcp_completed_migrations
+        ):
+            output.rcp_completed_migrations.update(
+                self._pending_rcp_completed_migrations
+            )
+            self._pending_rcp_completed_migrations.clear()
+        return output
 
     @torch.inference_mode()
     def execute_model(
@@ -615,10 +649,37 @@ class Worker(WorkerBase):
             intermediate_tensors = IntermediateTensors(tensor_dict)
 
         with self.annotate_profile(scheduler_output):
-            output = self.model_runner.execute_model(
-                scheduler_output, intermediate_tensors
-            )
-            if isinstance(output, (ModelRunnerOutput, NoneType)):
+            if (
+                self.rcp_worker_coordinator is not None
+                and scheduler_output.rcp_output is not None
+            ):
+                output = self.rcp_worker_coordinator.execute_step(
+                    scheduler_output,
+                    scheduler_output.rcp_output,
+                    lambda current_output: self.model_runner.execute_model(
+                        current_output, intermediate_tensors
+                    ),
+                )
+                self._pending_rcp_completed_migrations.update(
+                    self.rcp_worker_coordinator.poll_completed_migrations()
+                )
+            else:
+                output = self.model_runner.execute_model(
+                    scheduler_output, intermediate_tensors
+                )
+                if self.rcp_worker_coordinator is not None:
+                    self._pending_rcp_completed_migrations.update(
+                        self.rcp_worker_coordinator.poll_completed_migrations()
+                    )
+
+            if isinstance(output, ModelRunnerOutput):
+                if self._pending_rcp_completed_migrations:
+                    output.rcp_completed_migrations.update(
+                        self._pending_rcp_completed_migrations
+                    )
+                    self._pending_rcp_completed_migrations.clear()
+                return output
+            if isinstance(output, NoneType):
                 return output
 
         assert isinstance(output, IntermediateTensors)

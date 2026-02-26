@@ -39,6 +39,7 @@ from vllm.v1.core.sched.output import (
     SchedulerOutput,
 )
 from vllm.v1.core.sched.request_queue import SchedulingPolicy, create_request_queue
+from vllm.v1.core.sched.rcp_scheduler import RcpScheduler
 from vllm.v1.core.sched.utils import check_stop, remove_all
 from vllm.v1.engine import EngineCoreEventType, EngineCoreOutput, EngineCoreOutputs
 from vllm.v1.kv_cache_interface import KVCacheConfig
@@ -202,6 +203,13 @@ class Scheduler(SchedulerInterface):
         )
         self.use_pp = self.parallel_config.pipeline_parallel_size > 1
         self.use_v2_model_runner = envs.VLLM_USE_V2_MODEL_RUNNER
+        self.rcp_scheduler: RcpScheduler | None = None
+        if self.parallel_config.rcp_config.enable_rcp:
+            self.rcp_scheduler = RcpScheduler(
+                rcp_config=self.parallel_config.rcp_config,
+                dp_rank=self.parallel_config.data_parallel_rank,
+                dp_size=self.parallel_config.data_parallel_size,
+            )
 
     def schedule(self) -> SchedulerOutput:
         # NOTE(woosuk) on the scheduling algorithm:
@@ -232,10 +240,19 @@ class Scheduler(SchedulerInterface):
         # For logging.
         scheduled_timestamp = time.monotonic()
 
+        rcp_excluded_ids: set[str] = set()
+        if self.rcp_scheduler is not None:
+            rcp_excluded_ids = self.rcp_scheduler.pre_schedule(
+                self.running, self.kv_cache_manager.usage
+            )
+
         # First, schedule the RUNNING requests.
         req_index = 0
         while req_index < len(self.running) and token_budget > 0:
             request = self.running[req_index]
+            if request.request_id in rcp_excluded_ids:
+                req_index += 1
+                continue
 
             if (
                 request.num_output_placeholders > 0
@@ -676,6 +693,9 @@ class Scheduler(SchedulerInterface):
                 )
 
         # Construct the scheduler output.
+        scheduled_reqs_for_rcp = (
+            scheduled_new_reqs + scheduled_resumed_reqs + scheduled_running_reqs
+        )
         if self.use_v2_model_runner:
             scheduled_new_reqs = scheduled_new_reqs + scheduled_resumed_reqs
             scheduled_resumed_reqs = []
@@ -724,6 +744,10 @@ class Scheduler(SchedulerInterface):
             finished_req_ids=self.finished_req_ids,
             free_encoder_mm_hashes=self.encoder_cache_manager.get_freed_mm_hashes(),
         )
+        if self.rcp_scheduler is not None:
+            scheduler_output.rcp_output = self.rcp_scheduler.build_rcp_output(
+                scheduled_reqs_for_rcp
+            )
 
         # NOTE(Kuntai): this function is designed for multiple purposes:
         # 1. Plan the KV cache store
@@ -1180,6 +1204,10 @@ class Scheduler(SchedulerInterface):
         # KV Connector: update state for finished KV Transfers.
         if kv_connector_output:
             self._update_from_kv_xfer_finished(kv_connector_output)
+        if self.rcp_scheduler is not None and model_runner_output.rcp_completed_migrations:
+            self.rcp_scheduler.mark_migrations_completed(
+                model_runner_output.rcp_completed_migrations
+            )
 
         # collect KV cache events from KV cache manager
         events = self.kv_cache_manager.take_events()
@@ -1372,6 +1400,8 @@ class Scheduler(SchedulerInterface):
         assert request.is_finished()
         self.kv_cache_manager.free(request)
         del self.requests[request.request_id]
+        if self.rcp_scheduler is not None:
+            self.rcp_scheduler.remove_request(request.request_id)
 
     def get_num_unfinished_requests(self) -> int:
         return len(self.waiting) + len(self.running)

@@ -95,6 +95,13 @@ class CommonAttentionMetadata:
     dcp_local_seq_lens_cpu: torch.Tensor | None = None
     """Sequence lengths of the local rank in decode context parallelism world"""
 
+    rcp_request_sizes: torch.Tensor | None = None
+    rcp_request_sizes_cpu: torch.Tensor | None = None
+    """Per-request rcp_size in current batch order."""
+
+    rcp_max_reqs: int = 0
+    rcp_max_size: int = 1
+
     # WARNING: Deprecated fields. Will be removed in a future release (v0.14.0)
     _seq_lens_cpu: torch.Tensor | None = None
     _num_computed_tokens_cpu: torch.Tensor | None = None
@@ -157,6 +164,10 @@ class CommonAttentionMetadata:
             encoder_seq_lens_cpu=maybe_slice_reqs(self.encoder_seq_lens_cpu),
             dcp_local_seq_lens=maybe_slice_reqs(self.dcp_local_seq_lens),
             dcp_local_seq_lens_cpu=maybe_slice_reqs(self.dcp_local_seq_lens_cpu),
+            rcp_request_sizes=maybe_slice_reqs(self.rcp_request_sizes),
+            rcp_request_sizes_cpu=maybe_slice_reqs(self.rcp_request_sizes_cpu),
+            rcp_max_reqs=self.rcp_max_reqs,
+            rcp_max_size=self.rcp_max_size,
         )
 
 
@@ -265,6 +276,14 @@ def _make_metadata_with_slice(
         slot_mapping=slot_mapping,
         _seq_lens_cpu=seq_lens_cpu,
         _num_computed_tokens_cpu=num_computed_tokens_cpu,
+        rcp_request_sizes=attn_metadata.rcp_request_sizes[request_slice]
+        if attn_metadata.rcp_request_sizes is not None
+        else None,
+        rcp_request_sizes_cpu=attn_metadata.rcp_request_sizes_cpu[request_slice]
+        if attn_metadata.rcp_request_sizes_cpu is not None
+        else None,
+        rcp_max_reqs=attn_metadata.rcp_max_reqs,
+        rcp_max_size=attn_metadata.rcp_max_size,
     )
 
 

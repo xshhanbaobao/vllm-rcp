@@ -5,7 +5,7 @@ from argparse import ArgumentError
 
 import pytest
 
-from vllm.config import VllmConfig
+from vllm.config import ParallelConfig, RcpConfig, VllmConfig
 from vllm.engine.arg_utils import EngineArgs
 from vllm.usage.usage_lib import UsageContext
 from vllm.utils.argparse_utils import FlexibleArgumentParser
@@ -90,3 +90,51 @@ def test_defaults_with_usage_context():
     vllm_config = engine_args.create_engine_config(UsageContext.OPENAI_API_SERVER)
     assert vllm_config.scheduler_config.max_num_seqs == default_max_num_seqs
     assert vllm_config.scheduler_config.max_num_batched_tokens == default_server_tokens  # noqa: E501
+
+
+def test_rcp_args_from_cli():
+    parser = EngineArgs.add_cli_args(FlexibleArgumentParser())
+    args = parser.parse_args(
+        [
+            "--model",
+            "facebook/opt-125m",
+            "--tensor-parallel-size",
+            "1",
+            "--data-parallel-size",
+            "2",
+            "--enable-rcp",
+            "--max-rcp-size",
+            "2",
+            "--max-rcp-reqs",
+            "4",
+            "--rcp-schedule-policy",
+            "dynamic",
+            "--rcp-kv-cache-sync-interval",
+            "16",
+            "--rcp-upgrade-seq-len-thresholds",
+            "512,1024,2048",
+            "--rcp-migration-mode",
+            "parallel",
+            "--rcp-migration-layers-per-batch",
+            "2",
+        ]
+    )
+    engine_args = EngineArgs.from_cli_args(args=args)
+    assert engine_args.enable_rcp
+    assert engine_args.max_rcp_size == 2
+    assert engine_args.max_rcp_reqs == 4
+    assert engine_args.rcp_schedule_policy == "dynamic"
+    assert engine_args.rcp_kv_cache_sync_interval == 16
+    assert engine_args.rcp_upgrade_seq_len_thresholds == [512, 1024, 2048]
+    assert engine_args.rcp_migration_mode == "parallel"
+    assert engine_args.rcp_migration_layers_per_batch == 2
+
+
+def test_rcp_conflicts_with_dcp():
+    with pytest.raises(ValueError, match="RCP and DCP cannot be enabled"):
+        ParallelConfig(
+            tensor_parallel_size=1,
+            data_parallel_size=1,
+            decode_context_parallel_size=2,
+            rcp_config=RcpConfig(enable_rcp=True, max_rcp_size=1),
+        )

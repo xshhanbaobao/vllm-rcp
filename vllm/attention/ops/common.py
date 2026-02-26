@@ -238,6 +238,33 @@ def cp_lse_ag_out_rs(
     return out
 
 
+def cp_lse_ag_out_rs_dim0(
+    cp_attn_out: torch.Tensor,
+    cp_attn_lse: torch.Tensor,
+    cp_group: GroupCoordinator,
+    ctx: CPTritonContext | None = None,
+    return_lse: bool = False,
+    is_lse_base_on_e=True,
+):
+    """
+    Reduce-scatter on dim=0 after LSE correction.
+
+    cp_attn_out: [ B, H, D ]
+    cp_attn_lse: [ B, H ]
+    """
+    out, lse = _cp_lse_common(
+        cp_attn_out, cp_attn_lse, cp_group, ctx=ctx, is_lse_base_on_e=is_lse_base_on_e
+    )
+    out = cp_group.reduce_scatter(out, dim=0)
+
+    if return_lse:
+        cp_num_tokens = lse.shape[0] // cp_group.world_size
+        cp_rank = cp_group.rank_in_group
+        lse = lse[cp_num_tokens * cp_rank : cp_num_tokens * (cp_rank + 1), :]
+        return out, lse
+    return out
+
+
 def cp_lse_ag_out_ar(
     cp_attn_out: torch.Tensor,
     cp_attn_lse: torch.Tensor,

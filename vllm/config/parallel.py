@@ -12,6 +12,7 @@ from typing_extensions import Self
 
 import vllm.envs as envs
 from vllm.config.utils import config
+from vllm.config.rcp_config import RcpConfig
 from vllm.logger import init_logger
 from vllm.model_executor.layers.batch_invariant import (
     vllm_is_batch_invariant,
@@ -274,6 +275,9 @@ class ParallelConfig:
         should only be set by API server scale-out.
     """
 
+    rcp_config: RcpConfig = Field(default_factory=RcpConfig)
+    """Rollout context parallelism configuration."""
+
     @model_validator(mode="after")
     def _validate_parallel_config(self) -> Self:
         if self._api_process_rank >= self._api_process_count:
@@ -322,6 +326,28 @@ class ParallelConfig:
                 "Prefill context parallelism is not fully supported. "
                 "Please set prefill_context_parallel_size to 1."
             )
+        if self.rcp_config.enable_rcp:
+            if self.decode_context_parallel_size > 1:
+                raise ValueError(
+                    "RCP and DCP cannot be enabled at the same time. "
+                    "Please set decode_context_parallel_size to 1 when enabling RCP."
+                )
+            if self.data_parallel_size <= 1:
+                raise ValueError(
+                    "RCP requires data_parallel_size > 1, "
+                    f"got {self.data_parallel_size}."
+                )
+            if self.rcp_config.max_rcp_size > self.data_parallel_size:
+                raise ValueError(
+                    "max_rcp_size must be <= data_parallel_size, "
+                    f"got max_rcp_size={self.rcp_config.max_rcp_size}, "
+                    f"data_parallel_size={self.data_parallel_size}."
+                )
+            if self.data_parallel_size % self.rcp_config.max_rcp_size != 0:
+                raise ValueError(
+                    "data_parallel_size must be divisible by max_rcp_size for "
+                    "stable RCP grouping."
+                )
         return self
 
     @property

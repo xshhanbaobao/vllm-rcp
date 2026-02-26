@@ -173,6 +173,9 @@ class ModelRunnerOutput:
     # information related to cudagraph execution
     cudagraph_stats: CUDAGraphStat | None = None
 
+    # Request IDs with finished RCP migrations since previous scheduler step.
+    rcp_completed_migrations: set[str] = field(default_factory=set)
+
 
 # ModelRunnerOutput wrapper for async scheduling.
 class AsyncModelRunnerOutput(ABC):
